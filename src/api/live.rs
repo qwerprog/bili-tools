@@ -383,8 +383,20 @@ pub fn get_live_danmaku_history(room_id: i64) -> Result<serde_json::Value> {
     Ok(data)
 }
 
-fn live_danmaku_form(cookies: &Cookies, room_id: i64, msg: &str, rnd: u64) -> Result<String> {
-    serde_urlencoded::to_string([
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveDanmakuReply {
+    pub reply_mid: i64,
+    pub reply_dmid: Option<String>,
+}
+
+fn live_danmaku_form(
+    cookies: &Cookies,
+    room_id: i64,
+    msg: &str,
+    rnd: u64,
+    reply: Option<&LiveDanmakuReply>,
+) -> Result<String> {
+    let mut fields = vec![
         ("bubble", "0".to_string()),
         ("msg", msg.to_string()),
         ("color", "16777215".to_string()),
@@ -394,11 +406,32 @@ fn live_danmaku_form(cookies: &Cookies, room_id: i64, msg: &str, rnd: u64) -> Re
         ("roomid", room_id.to_string()),
         ("csrf", cookies.bili_jct.clone()),
         ("csrf_token", cookies.bili_jct.clone()),
-    ])
-    .map_err(|e| BiliLiveError::Parse(format!("表单编码失败: {e}")))
+    ];
+    if let Some(r) = reply
+        && r.reply_mid > 0
+    {
+        fields.push(("reply_mid", r.reply_mid.to_string()));
+        fields.push(("reply_attr", "0".to_string()));
+        if let Some(ref dmid) = r.reply_dmid
+            && !dmid.is_empty()
+        {
+            fields.push(("replay_dmid", dmid.clone()));
+        }
+    }
+    serde_urlencoded::to_string(fields)
+        .map_err(|e| BiliLiveError::Parse(format!("表单编码失败: {e}")))
 }
 
 pub fn send_live_danmaku(cookies: &Cookies, room_id: i64, msg: &str) -> Result<serde_json::Value> {
+    send_live_danmaku_with_reply(cookies, room_id, msg, None)
+}
+
+pub fn send_live_danmaku_with_reply(
+    cookies: &Cookies,
+    room_id: i64,
+    msg: &str,
+    reply: Option<&LiveDanmakuReply>,
+) -> Result<serde_json::Value> {
     let wbi_query =
         crate::api::wbi::sign_params(&[("web_location", "444.8")], Some(&cookies.sessdata)).ok();
     let base = format!("{}/msg/send", crate::api::client::live_api_base_url());
@@ -411,7 +444,7 @@ pub fn send_live_danmaku(cookies: &Cookies, room_id: i64, msg: &str) -> Result<s
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    let body = live_danmaku_form(cookies, room_id, msg, rnd)?;
+    let body = live_danmaku_form(cookies, room_id, msg, rnd, reply)?;
     let referer = format!("https://live.bilibili.com/{room_id}");
 
     let response = crate::api::client::post(&url)
@@ -759,5 +792,30 @@ mod tests {
         assert!(form.contains(&("csrf_token".into(), "jct_123".into())));
         assert!(form.contains(&("fontsize".into(), "25".into())));
         assert!(form.contains(&("color".into(), "16777215".into())));
+    }
+
+    #[test]
+    fn live_danmaku_form_includes_reply_fields_when_present() {
+        let cookies = Cookies {
+            bili_jct: "jct_xyz".into(),
+            ..Default::default()
+        };
+        let reply = LiveDanmakuReply {
+            reply_mid: 424242,
+            reply_dmid: Some("dm-uuid-123".into()),
+        };
+        let encoded = live_danmaku_form(&cookies, 31686846, "收到！", 1700000000, Some(&reply))
+            .unwrap();
+        let form: Vec<(String, String)> = serde_urlencoded::from_str(&encoded).unwrap();
+        assert!(form.contains(&("reply_mid".into(), "424242".into())));
+        assert!(form.contains(&("reply_attr".into(), "0".into())));
+        assert!(form.contains(&("replay_dmid".into(), "dm-uuid-123".into())));
+        assert!(form.contains(&("msg".into(), "收到！".into())));
+
+        let plain_encoded =
+            live_danmaku_form(&cookies, 31686846, "普通弹幕", 1700000000, None).unwrap();
+        let plain_form: Vec<(String, String)> = serde_urlencoded::from_str(&plain_encoded).unwrap();
+        assert!(!plain_form.iter().any(|(k, _)| k == "reply_mid"));
+        assert!(!plain_form.iter().any(|(k, _)| k == "replay_dmid"));
     }
 }
