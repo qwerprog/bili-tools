@@ -75,7 +75,7 @@ agy plugin install https://github.com/qwerprog/bili-tools/tree/main/plugins/bili
 ```bash
 # 通用标识解析
 bit resolve https://b23.tv/pigt3PQ          # 展开 b23.tv 短链接并解析目标 ID
-bit resolve "https://www.bilibili.com/video/BV1hp4y1k7SV?p=2" --no-network
+bit resolve "https://www.bilibili.com/video/BV1SLyfzGEiL?p=2" --no-network
 
 # 账号管理
 bit auth login                              # 交互选择登录方式 (Web/TV扫码, 短信, 密码, Cookie)
@@ -87,20 +87,20 @@ bit auth logout                             # 退出登录并清除凭证
 
 # 直播模块
 bit live start                              # 交互式开播
-bit live start -a 398 -t "标题"              # 指定分区与标题直接开播
+bit live start -a 398 -t "Title"            # 指定分区与标题直接开播
 bit live stop                               # 立即下播
 bit live stop -d 30m                        # 30分钟后下播（Ctrl+C 取消）
 bit live status                             # 查看自己直播间实时状态
 bit live info 76                            # 查看任意直播间详情（支持短号/URL）
 bit live following                          # 查看已关注主播的开播情况
-bit live title "新标题"                      # 修改直播间标题
-bit live area "游戏"                         # 搜索或列出直播分区
+bit live title "New Title"                  # 修改直播间标题
+bit live area "Gaming"                      # 搜索或列出直播分区
 bit live stream 76 -Q 10000                 # 获取直播间拉流地址（-Q 指定画质）
 bit live danmaku 76 --limit 20              # 查看直播间近期弹幕快照
 bit live danmaku 76 -f                      # 持续监听直播间实时弹幕流（配合 --json 输出 NDJSON）
 bit live chat                               # 打开看发一体的终端实时弹幕聊天室 TUI（默认进自己直播间）
 bit live chat 76 --no-enter                 # 进入指定直播间聊天室并初始隐藏进房提示
-bit live send 76 "主播好"                    # 向直播间发送弹幕
+bit live send 76 "Hello"                    # 向直播间发送弹幕
 bit live record 76 -o live.flv -Q 400 -d 5m # 录制直播流（需要 ffmpeg）
 bit live record 76 --danmaku -w -o live.flv # 24/7 守候录制并同步保存 .ass 弹幕
 bit -D live start -a 372 -s                 # 国内直连模式开播（绕过本机代理/TUN，输出 OBS 免代理地址）
@@ -108,60 +108,60 @@ bit -D live start -a 372 -s                 # 国内直连模式开播（绕过�
 # 搜索发现
 bit search hot --limit 20                   # 查看实时热搜榜
 bit search video "Rust" --order click       # 搜索视频（WBI 签名加密鉴权）
-bit search user "老番茄" --order fans        # 搜索 UP 主
-bit search live "自习室"                     # 搜索直播间
+bit search user "Rust" --order fans         # 搜索 UP 主
+bit search live "Study"                     # 搜索直播间
 
 # 视频查询、下载与互动
-bit video info BV1hp4y1k7SV                 # 查看视频详情（播放/弹幕/分P列表）
-bit video streams BV1hp4y1k7SV -p 1         # 查看可用清晰度、编码与流地址
-bit video subtitle BV1hp4y1k7SV --format srt -o sub.srt
-bit video summary BV1hp4y1k7SV              # 查看视频 AI 总结与大纲
-bit video tags BV1hp4y1k7SV                 # 查看视频标签
-bit video related BV1hp4y1k7SV              # 查看相关推荐视频
-bit video danmaku BV1hp4y1k7SV --format ass -o dm.ass
-bit video comments BV1hp4y1k7SV --sort hot  # 查看评论列表（默认多行树状完整展示；支持 -i 交互浏览 / --root <RPID> 楼中楼 / --compact 紧凑表 / --json --raw 原始数据）
-bit video comment post BV1hp4y1k7SV "好评"   # 发表/点赞/删除评论 (post/like/delete)
-bit video like BV1hp4y1k7SV                 # 点赞
-bit video coin BV1hp4y1k7SV -n 2            # 投币 (1-2)
-bit video triple BV1hp4y1k7SV               # 一键三连
-bit video download BV1hp4y1k7SV -p 1 -Q 80 -e hevc --danmaku --subtitle --cover
-bit video upload a.mp4 --title "演示" --tid 171 --tag "工具,CLI" # UPOS 投稿（支持多 P / --line / --cover43 / --topic）
+bit video info BV1SLyfzGEiL                 # 查看视频详情（播放/弹幕/分P列表）
+bit video streams BV1SLyfzGEiL -p 1         # 查看可用清晰度、编码与流地址
+bit video subtitle BV1SLyfzGEiL --format srt -o sub.srt
+bit video summary BV1SLyfzGEiL              # 查看视频 AI 总结与大纲
+bit video tags BV1SLyfzGEiL                 # 查看视频标签
+bit video related BV1SLyfzGEiL              # 查看相关推荐视频
+bit video danmaku BV1SLyfzGEiL --format ass -o dm.ass
+bit video comments BV1SLyfzGEiL --sort hot  # 查看评论列表（默认多行树状完整展示；支持 -i 交互浏览 / --root <RPID> 楼中楼 / --compact 紧凑表 / --json --raw 原始数据）
+bit video comment post BV1SLyfzGEiL "Nice"  # 发表/点赞/删除评论 (post/like/delete)
+bit video like BV1SLyfzGEiL                 # 点赞
+bit video coin BV1SLyfzGEiL -n 2            # 投币 (1-2)
+bit video triple BV1SLyfzGEiL               # 一键三连
+bit video download BV1SLyfzGEiL -p 1 -Q 80 -e hevc --danmaku --subtitle --cover
+bit video upload a.mp4 -t "Demo" --tid 171  # UPOS 投稿（支持多 P / --tag / --line / --cover43 / --topic）
 bit video append <BVID> b.mp4               # 向已有稿件追加分 P
-bit video replace <BVID> new.mp4 -t "新标题" # 替换稿件视频文件（保留 BV 号，可同时改标题，需重新审核）
-bit video edit <BVID> -t "新标题" --cover43 c4x3.png # 增量编辑稿件元数据（不重传视频，保留未指定字段与分 P）
+bit video replace <BVID> new.mp4 -t "New"   # 替换稿件视频文件（保留 BV 号，可同时改标题，需重新审核）
+bit video edit <BVID> --cover43 c4x3.png    # 增量编辑稿件元数据（不重传视频，支持 -t/--cover43，保留未指定字段与分 P）
 bit video topics --tid 171 --activity-only  # 查询创作中心可用投稿话题与官方活动标签 (topic_id / mission_id)
 bit video studio ls                         # 查看创作中心个人稿件列表
 
 # 字幕轨管理（SRT 自动转 BCC；同一个分P+语言上传多次会生成多个版本）
-bit video subtitle-upload BV1hp4y1k7SV sub.zh.srt --lang zh  # 提交字幕（--draft 存草稿，--dry-run 只离线转换，--no-verify 跳过回查）
-bit video subtitle-list BV1hp4y1k7SV -p 1                    # 查看分P字幕轨（省略 VIDEO 查看账号全部字幕）
-bit video subtitle-delete BV1hp4y1k7SV --id <SUBTITLE_ID> -y # 删除字幕轨（软删除，条目 status 变为 4）
+bit video subtitle-upload BV1SLyfzGEiL sub.zh.srt --lang zh  # 提交字幕（--draft 存草稿，--dry-run 只离线转换，--no-verify 跳过回查）
+bit video subtitle-list BV1SLyfzGEiL -p 1                    # 查看分P字幕轨（省略 VIDEO 查看账号全部字幕）
+bit video subtitle-delete BV1SLyfzGEiL --id <SUBTITLE_ID> -y # 删除字幕轨（软删除，条目 status 变为 4）
 
 # 用户主页、动态与榜单
-bit user info https://space.bilibili.com/293793435
-bit user videos 293793435 --order click --page-size 10
-bit user dynamics 293793435
-bit user follow 293793435                   # 关注 UP 主
-bit user unfollow 293793435                 # 取消关注
+bit user info https://space.bilibili.com/400880294
+bit user videos 400880294 --order click --page-size 10
+bit user dynamics 400880294
+bit user follow 400880294                   # 关注 UP 主
+bit user unfollow 400880294                 # 取消关注
 bit feed --type video                       # 查看已关注 UP 主动态流
 bit rank video --rid 0 --type all           # 全站/分区视频排行榜
 bit rank popular --page 1 --page-size 20    # 综合热门视频
 
 # 个人数据
 bit fav list                                # 列出所有收藏夹
-bit fav show <收藏夹ID>                      # 查看指定收藏夹内容
+bit fav show <MEDIA_ID>                     # 查看指定收藏夹内容
 bit fav export <ID> --format csv -o fav.csv # 导出收藏夹（支持 json/csv/text）
-bit fav add <收藏夹ID> BV1hp4y1k7SV          # 添加视频到收藏夹
-bit fav remove <收藏夹ID> BV1hp4y1k7SV       # 从收藏夹移除视频
-bit fav clean <收藏夹ID> -y                  # 清理失效视频
-bit fav create "新建收藏夹" --private         # 创建收藏夹
-bit fav delete <收藏夹ID> -y                 # 删除收藏夹
+bit fav add <MEDIA_ID> BV1SLyfzGEiL         # 添加视频到收藏夹
+bit fav remove <MEDIA_ID> BV1SLyfzGEiL      # 从收藏夹移除视频
+bit fav clean <MEDIA_ID> -y                 # 清理失效视频
+bit fav create "My Fav" --private           # 创建收藏夹
+bit fav delete <MEDIA_ID> -y                # 删除收藏夹
 bit later list                              # 查看稍后再看列表
-bit later add BV1hp4y1k7SV                  # 添加到稍后再看
-bit later remove BV1hp4y1k7SV               # 从稍后再看移除
+bit later add BV1SLyfzGEiL                  # 添加到稍后再看
+bit later remove BV1SLyfzGEiL               # 从稍后再看移除
 bit later clear --viewed-only -y            # 清理已看完视频
 bit history list --limit 10 -c archive      # 查看观看历史（-c: all/archive/live/article）
-bit history delete BV1hp4y1k7SV             # 删除单条历史记录
+bit history delete BV1SLyfzGEiL             # 删除单条历史记录
 bit history clear -y                        # 清空观看历史
 
 # 全局选项与多账号隔离
@@ -250,11 +250,11 @@ bit live start
   ✔ 使用上次的分区: 自习室 - 372
 ✔ 请输入新标题（回车保留原标题） · 晚上随便播会儿
 
-  ╭─ 🎬 直播已开启 · 房间 31686846 ──────────────────────────╮
-  │ 推流地址   rtmp://live-push.bilivideo.com/live-bvc/     │
-  │   推流码   ?strea************...g=13  (加 -s 查看完整码) │
-  │ 本地保存   ~/.config/bit/stream_info.txt                 │
-  ╰───────────────────────────────────────────────────────╯
+  ╭─ 🎬 直播已开启 · 房间 31686846
+  │ 推流地址   rtmp://live-push.bilivideo.com/live-bvc/
+  │   推流码   ?strea************...g=13  (加 -s 查看完整码)
+  │ 本地保存   ~/.config/bit/stream_info.txt
+  ╰─────────────────────────────────────────────────────────
 
 # 查看直播间状态 — 粉蓝渐变小电视 Logo + 状态与统计卡片
 bit live status

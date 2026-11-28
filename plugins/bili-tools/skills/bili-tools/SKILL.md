@@ -38,28 +38,28 @@ bit --json resolve "https://b23.tv/pigt3PQ"
 
 ### 2. Summarize or Inspect a Video / Bangumi (`BV`/`av`/`ep`/`ss`/`md`)
 ```bash
-bit --json video info BV1hp4y1k7SV
-bit --json video summary BV1hp4y1k7SV
-bit --json video subtitle BV1hp4y1k7SV --format srt -o sub.srt
-bit --json video tags BV1hp4y1k7SV
+bit --json video info BV1SLyfzGEiL
+bit --json video summary BV1SLyfzGEiL
+bit --json video subtitle BV1SLyfzGEiL --format srt -o sub.srt
+bit --json video tags BV1SLyfzGEiL
 ```
 
 ### 3. Read Comments & Sub-Replies ("楼中楼")
 ```bash
 # Clean structured JSON (strips avatar/sailing/vip widget bloat; pass --raw for untouched upstream JSON):
-bit --json video comments BV1hp4y1k7SV --sort hot --page 1
+bit --json video comments BV1SLyfzGEiL --sort hot --page 1
 # Expand sub-replies under a root comment RPID:
-bit --json video comments BV1hp4y1k7SV --root <RPID> --page 1
+bit --json video comments BV1SLyfzGEiL --root <RPID> --page 1
 # Interactive TUI comment browser (TTY only, no --json):
-bit video comments BV1hp4y1k7SV -i
+bit video comments BV1SLyfzGEiL -i
 ```
 
 ### 4. Download Video, Audio, Danmaku, or Sidecars
 ```bash
 # Full muxed MP4 with danmaku (.ass), subtitle, and cover:
-bit --json video download BV1hp4y1k7SV -p 1 -Q 1080p60 -e h264 --danmaku --subtitle --cover
+bit --json video download BV1SLyfzGEiL -p 1 -Q 1080p60 -e h264 --danmaku --subtitle --cover
 # Audio-only (.flac):
-bit --json video download BV1hp4y1k7SV --audio-only -o audio.flac
+bit --json video download BV1SLyfzGEiL --audio-only -o audio.flac
 ```
 
 ### 5. Search, Rankings, User Profiles & Feeds
@@ -97,17 +97,17 @@ bit --json video edit <BVID> --topic "活动话题名" --cover43 cover-4x3.png
 ### 8. Subtitle Track Management (Confirm Writes First)
 ```bash
 # Convert a local SRT to BCC and submit it to one part (adds a new version):
-bit --json video subtitle-upload BV1hp4y1k7SV sub.zh.srt --lang zh -p 1
+bit --json video subtitle-upload BV1SLyfzGEiL sub.zh.srt --lang zh -p 1
 # Save as draft, or verify the conversion offline (zero network requests):
-bit --json video subtitle-upload BV1hp4y1k7SV sub.zh.srt --lang zh --draft
-bit --json video subtitle-upload BV1hp4y1k7SV sub.zh.srt --lang zh --dry-run
+bit --json video subtitle-upload BV1SLyfzGEiL sub.zh.srt --lang zh --draft
+bit --json video subtitle-upload BV1SLyfzGEiL sub.zh.srt --lang zh --dry-run
 # Large batches: skip the post-submit author/list poll, then verify with subtitle-list
-bit --json video subtitle-upload BV1hp4y1k7SV sub.zh.srt --lang zh -p 1 --no-verify
+bit --json video subtitle-upload BV1SLyfzGEiL sub.zh.srt --lang zh -p 1 --no-verify
 # List subtitle tracks for a part, or for the whole account:
-bit --json video subtitle-list BV1hp4y1k7SV -p 1 --status all
+bit --json video subtitle-list BV1SLyfzGEiL -p 1 --status all
 bit --json video subtitle-list --status deleted
 # Delete tracks (soft delete; non-interactive/--json requires -y):
-bit --json -y video subtitle-delete BV1hp4y1k7SV --id <SUBTITLE_ID> -p 1
+bit --json -y video subtitle-delete BV1SLyfzGEiL --id <SUBTITLE_ID> -p 1
 ```
 - `--lang` accepts base ISO codes only (`en`, `zh`, `zh-Hant`, `ja`, `ko`); `zh-Hans` / `zh-CN` / `en-US` are normalized before upload.
 - Uploading adds a **new version** for `(cid, lang)`; older versions remain and stay visible in the list.
