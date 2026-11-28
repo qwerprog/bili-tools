@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 static CTRLC_COUNT: AtomicUsize = AtomicUsize::new(0);
 static ALT_SCREEN_ACTIVE: AtomicBool = AtomicBool::new(false);
+static KB_ENHANCEMENT_ACTIVE: AtomicBool = AtomicBool::new(false);
 static STDERR_CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
 static TEMP_PATHS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
@@ -43,6 +44,11 @@ pub fn sleep_interruptible(total: Duration) -> Result<()> {
 /// 标记全屏备用屏幕缓冲区状态（供紧急中断兜底恢复）
 pub fn set_alt_screen_active(active: bool) {
     ALT_SCREEN_ACTIVE.store(active, Ordering::SeqCst);
+}
+
+/// 标记键盘增强协议是否已启用（供紧急中断兜底恢复）
+pub fn set_kb_enhancement_active(active: bool) {
+    KB_ENHANCEMENT_ACTIVE.store(active, Ordering::SeqCst);
 }
 
 /// 标记 stderr 光标是否被隐藏（避免向重定向的 stdout 输出控制序列）
@@ -94,17 +100,24 @@ pub fn cleanup_registered_temp_files() {
     }
 }
 
-/// 恢复终端原始模式、备用屏幕与光标显示（严禁向非全屏重定向 stdout 写入 ANSI 序列）
+/// 恢复终端原始模式、键盘增强协议、备用屏幕与光标显示（严禁向非全屏重定向 stdout 写入 ANSI 序列）
 pub fn restore_terminal_state() {
     let _ = crossterm::terminal::disable_raw_mode();
 
-    if ALT_SCREEN_ACTIVE.swap(false, Ordering::SeqCst) && std::io::stdout().is_terminal() {
+    let kb_was_active = KB_ENHANCEMENT_ACTIVE.swap(false, Ordering::SeqCst);
+    let alt_was_active = ALT_SCREEN_ACTIVE.swap(false, Ordering::SeqCst);
+    if (kb_was_active || alt_was_active) && std::io::stdout().is_terminal() {
         let mut stdout = std::io::stdout();
-        let _ = crossterm::execute!(
-            stdout,
-            crossterm::cursor::Show,
-            crossterm::terminal::LeaveAlternateScreen
-        );
+        if kb_was_active {
+            let _ = crossterm::execute!(stdout, crossterm::event::PopKeyboardEnhancementFlags);
+        }
+        if alt_was_active {
+            let _ = crossterm::execute!(
+                stdout,
+                crossterm::cursor::Show,
+                crossterm::terminal::LeaveAlternateScreen
+            );
+        }
     }
 
     if (STDERR_CURSOR_HIDDEN.swap(false, Ordering::SeqCst) || is_interrupted())
@@ -159,5 +172,13 @@ mod tests {
         assert!(!file_path.exists());
         let registered_after = TEMP_PATHS.lock().unwrap().contains(&file_path);
         assert!(!registered_after);
+    }
+
+    #[test]
+    fn kb_enhancement_flag_tracks_state_and_clears_cleanly() {
+        set_kb_enhancement_active(true);
+        assert!(KB_ENHANCEMENT_ACTIVE.load(Ordering::SeqCst));
+        set_kb_enhancement_active(false);
+        assert!(!KB_ENHANCEMENT_ACTIVE.load(Ordering::SeqCst));
     }
 }
