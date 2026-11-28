@@ -7,8 +7,8 @@ mod logger;
 mod ui;
 mod utils;
 
+use clap::FromArgMatches;
 use clap::error::ErrorKind;
-use clap::{CommandFactory, FromArgMatches};
 use crossterm::style::Stylize;
 use logger::init_logger;
 
@@ -118,7 +118,7 @@ fn main() {
         cli::output::set_no_color(true);
     }
 
-    let mut cmd = cli::Cli::command();
+    let mut cmd = cli::localized_cli_command();
     if raw.no_color || raw.json {
         cmd = cmd.color(clap::ColorChoice::Never);
     }

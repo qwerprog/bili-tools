@@ -1,7 +1,51 @@
 use crate::api::upload::{StudioArchiveStatus, UploadLine};
 use clap::builder::styling::{AnsiColor, Color as ClapColor, RgbColor, Styles};
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Arg, ArgAction, Command, CommandFactory, Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
+
+/// 递归中文化所有层级命令（根命令及二、三级子命令）的 `-h/--help`、`-V/--version` 与内置 `help` 子命令说明
+pub fn localized_cli_command() -> Command {
+    let mut cmd = localize_flags_recursive(Cli::command());
+    cmd.build();
+    localize_builtin_help_subcommand_recursive(cmd)
+}
+
+fn localize_flags_recursive(mut cmd: Command) -> Command {
+    if !cmd.is_disable_help_flag_set() {
+        cmd = cmd.disable_help_flag(true).arg(
+            Arg::new("help")
+                .short('h')
+                .long("help")
+                .action(ArgAction::Help)
+                .help("显示帮助"),
+        );
+    }
+    if cmd.get_version().is_some() && !cmd.is_disable_version_flag_set() {
+        cmd = cmd.disable_version_flag(true).arg(
+            Arg::new("version")
+                .short('V')
+                .long("version")
+                .action(ArgAction::Version)
+                .help("显示版本号"),
+        );
+    }
+    cmd.mut_subcommands(localize_flags_recursive)
+}
+
+fn localize_builtin_help_subcommand_recursive(cmd: Command) -> Command {
+    cmd.mut_subcommands(|sub| {
+        if sub.get_name() == "help" {
+            let has_subcmd_arg = sub.get_arguments().any(|a| a.get_id() == "subcommand");
+            let mut sub = sub.about("显示本帮助或指定子命令的帮助信息");
+            if has_subcmd_arg {
+                sub = sub.mut_arg("subcommand", |a| a.help("要查看帮助的子命令"));
+            }
+            sub
+        } else {
+            localize_builtin_help_subcommand_recursive(sub)
+        }
+    })
+}
 
 pub fn bili_clap_styles() -> Styles {
     Styles::styled()
@@ -2513,5 +2557,52 @@ mod tests {
             Cli::try_parse_from(["bit", "video", "comments", "BV1xx", "--compact", "-i"]).is_err()
         );
         assert!(Cli::try_parse_from(["bit", "video", "comments", "BV1xx", "-i", "--raw"]).is_err());
+    }
+
+    #[test]
+    fn test_all_subcommands_localize_help_and_version_flags() {
+        fn check_recursive(cmd: &mut Command, path: &str, count: &mut usize) {
+            if cmd.get_name() == "help" {
+                return;
+            }
+            *count += 1;
+            let short_help = cmd.render_help().to_string();
+            let long_help = cmd.render_long_help().to_string();
+            for (kind, text) in [("short", &short_help), ("long", &long_help)] {
+                assert!(
+                    !text.contains("Print help"),
+                    "{path} ({kind}) still has English 'Print help':\n{text}"
+                );
+                assert!(
+                    !text.contains("Print version"),
+                    "{path} ({kind}) still has English 'Print version':\n{text}"
+                );
+                assert!(
+                    !text.contains("Print this message or the help"),
+                    "{path} ({kind}) still has English help subcommand description:\n{text}"
+                );
+                assert!(
+                    text.contains("显示帮助"),
+                    "{path} ({kind}) missing localized '显示帮助':\n{text}"
+                );
+            }
+            if cmd.get_version().is_some() {
+                assert!(
+                    short_help.contains("显示版本号"),
+                    "{path} missing localized '显示版本号':\n{short_help}"
+                );
+            }
+            for sub in cmd.get_subcommands_mut() {
+                let sub_path = format!("{path} {}", sub.get_name());
+                check_recursive(sub, &sub_path, count);
+            }
+        }
+
+        let mut root = localized_cli_command();
+        root.clone().debug_assert();
+        let mut visited = 0usize;
+        check_recursive(&mut root, "bit", &mut visited);
+        // 确认覆盖了全部一级、二级与三级子命令
+        assert!(visited >= 50, "expected >= 50 commands, got {visited}");
     }
 }

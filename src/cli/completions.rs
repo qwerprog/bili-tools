@@ -1,7 +1,6 @@
-use crate::cli::args::{Cli, Shell};
+use crate::cli::args::{Shell, localized_cli_command};
 use crate::error::Result;
 use crate::{user_info, user_success};
-use clap::CommandFactory;
 use clap_complete::{generate, shells};
 use std::io::Write;
 
@@ -16,7 +15,7 @@ fn shell_name(shell: Shell) -> &'static str {
 }
 
 pub fn generate_completion_script(shell: Shell) -> Vec<u8> {
-    let mut cmd = Cli::command();
+    let mut cmd = localized_cli_command();
     let mut buf = Vec::new();
     match shell {
         Shell::Bash => generate(shells::Bash, &mut cmd, "bit", &mut buf),
