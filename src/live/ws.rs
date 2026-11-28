@@ -60,15 +60,23 @@ pub enum LiveEvent {
         is_admin: bool,
         color_rgb: u32,
         is_self: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        dmid: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reply_mid: Option<i64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reply_uname: Option<String>,
     },
     SuperChat {
         time: String,
+        uid: i64,
         uname: String,
         price: i64,
         text: String,
     },
     Gift {
         time: String,
+        uid: i64,
         uname: String,
         action: String,
         gift_name: String,
@@ -76,12 +84,14 @@ pub enum LiveEvent {
     },
     GuardBuy {
         time: String,
+        uid: i64,
         uname: String,
         guard_name: String,
         num: u64,
     },
     Interact {
         time: String,
+        uid: i64,
         uname: String,
         kind: InteractKind,
         medal: Option<(String, u32)>,
@@ -198,10 +208,20 @@ fn decode_ws_packets_depth(data: &[u8], depth: u8) -> Result<Vec<DecodedFrame>> 
     Ok(frames)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedInteractV2 {
+    pub uid: i64,
+    pub uname: String,
+    pub kind: InteractKind,
+    pub medal: Option<MedalBadge>,
+}
+
 /// 纯 Rust 轻量解码 INTERACT_WORD_V2 的 base64 protobuf 负载（零 protoc 依赖）
-pub fn decode_interact_word_v2(b64_pb: &str) -> Option<(String, InteractKind, Option<MedalBadge>)> {
+pub fn decode_interact_word_v2(b64_pb: &str) -> Option<DecodedInteractV2> {
     let bytes = general_purpose::STANDARD.decode(b64_pb.trim()).ok()?;
     let mut pos = 0usize;
+    let mut uid = 0i64;
+    let mut uinfo_uid = 0i64;
     let mut uname = String::new();
     let mut uinfo_uname = String::new();
     let mut msg_type = 0u64;
@@ -213,6 +233,9 @@ pub fn decode_interact_word_v2(b64_pb: &str) -> Option<(String, InteractKind, Op
         let wire_type = tag & 0x07;
 
         match (field_num, wire_type) {
+            (1, 0) => {
+                uid = read_varint(&bytes, &mut pos)? as i64;
+            }
             (2, 2) => {
                 let slice = read_len_delimited(&bytes, &mut pos)?;
                 if let Ok(s) = std::str::from_utf8(slice) {
@@ -228,7 +251,11 @@ pub fn decode_interact_word_v2(b64_pb: &str) -> Option<(String, InteractKind, Op
             }
             (22, 2) => {
                 let slice = read_len_delimited(&bytes, &mut pos)?;
-                if let Some(u) = decode_pb_uinfo_name(slice) {
+                let (inner_uid, inner_name) = decode_pb_uinfo(slice);
+                if inner_uid > 0 {
+                    uinfo_uid = inner_uid;
+                }
+                if let Some(u) = inner_name {
                     uinfo_uname = u;
                 }
             }
@@ -236,10 +263,13 @@ pub fn decode_interact_word_v2(b64_pb: &str) -> Option<(String, InteractKind, Op
         }
     }
 
-    let final_name = if !uname.is_empty() {
+    let final_uid = if uid > 0 { uid } else { uinfo_uid };
+    let final_name = if !uname.is_empty() && !uname.contains('*') {
         uname
     } else if !uinfo_uname.is_empty() {
         uinfo_uname
+    } else if !uname.is_empty() {
+        uname
     } else {
         return None;
     };
@@ -251,7 +281,12 @@ pub fn decode_interact_word_v2(b64_pb: &str) -> Option<(String, InteractKind, Op
         _ => return None,
     };
 
-    Some((final_name, kind, medal))
+    Some(DecodedInteractV2 {
+        uid: final_uid,
+        uname: final_name,
+        kind,
+        medal,
+    })
 }
 
 fn decode_pb_fans_medal(buf: &[u8]) -> Option<(String, u32)> {
@@ -278,26 +313,53 @@ fn decode_pb_fans_medal(buf: &[u8]) -> Option<(String, u32)> {
     }
 }
 
-fn decode_pb_uinfo_name(buf: &[u8]) -> Option<String> {
+fn decode_pb_uinfo(buf: &[u8]) -> (i64, Option<String>) {
     let mut pos = 0usize;
+    let mut uid = 0i64;
+    let mut name = None;
     while pos < buf.len() {
-        let tag = read_varint(buf, &mut pos)?;
-        if (tag >> 3) == 2 && (tag & 0x07) == 2 {
-            let base = read_len_delimited(buf, &mut pos)?;
-            let mut bpos = 0usize;
-            while bpos < base.len() {
-                let btag = read_varint(base, &mut bpos)?;
-                if (btag >> 3) == 1 && (btag & 0x07) == 2 {
-                    let s = read_len_delimited(base, &mut bpos)?;
-                    return std::str::from_utf8(s).ok().map(str::to_string);
+        let Some(tag) = read_varint(buf, &mut pos) else {
+            break;
+        };
+        match (tag >> 3, tag & 0x07) {
+            (1, 0) => {
+                if let Some(v) = read_varint(buf, &mut pos) {
+                    uid = v as i64;
+                } else {
+                    break;
                 }
-                skip_pb_field(base, &mut bpos, btag & 0x07)?;
             }
-        } else {
-            skip_pb_field(buf, &mut pos, tag & 0x07)?;
+            (2, 2) => {
+                let Some(base) = read_len_delimited(buf, &mut pos) else {
+                    break;
+                };
+                let mut bpos = 0usize;
+                while bpos < base.len() {
+                    let Some(btag) = read_varint(base, &mut bpos) else {
+                        break;
+                    };
+                    if (btag >> 3) == 1 && (btag & 0x07) == 2 {
+                        if let Some(s) = read_len_delimited(base, &mut bpos) {
+                            name = std::str::from_utf8(s)
+                                .ok()
+                                .filter(|n| !n.is_empty())
+                                .map(str::to_string);
+                        }
+                        break;
+                    }
+                    if skip_pb_field(base, &mut bpos, btag & 0x07).is_none() {
+                        break;
+                    }
+                }
+            }
+            (_, wt) => {
+                if skip_pb_field(buf, &mut pos, wt).is_none() {
+                    break;
+                }
+            }
         }
     }
-    None
+    (uid, name)
 }
 
 fn read_varint(buf: &[u8], pos: &mut usize) -> Option<u64> {
@@ -373,10 +435,18 @@ pub fn parse_live_command(json: &Value, self_uid: i64) -> Option<LiveEvent> {
             .unwrap_or(0xFFFFFF) as u32;
 
         let sender_arr = info.get(2).and_then(Value::as_array);
-        let uid = sender_arr
+        let mut uid = sender_arr
             .and_then(|a| a.first())
             .and_then(Value::as_i64)
             .unwrap_or(0);
+        if uid == 0
+            && let Some(extra_uid) = meta
+                .and_then(|m| m.get(15))
+                .and_then(|e| e["user"]["uid"].as_i64())
+                .filter(|&id| id > 0)
+        {
+            uid = extra_uid;
+        }
         let mut uname = sender_arr
             .and_then(|a| a.get(1))
             .and_then(Value::as_str)
@@ -393,6 +463,29 @@ pub fn parse_live_command(json: &Value, self_uid: i64) -> Option<LiveEvent> {
         if uname.is_empty() {
             uname = "观众".to_string();
         }
+
+        let extra_json = meta
+            .and_then(|m| m.get(15))
+            .and_then(|e| e["extra"].as_str())
+            .and_then(|s| serde_json::from_str::<Value>(s).ok());
+        let dmid = extra_json
+            .as_ref()
+            .and_then(|v| v["id_str"].as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let reply_mid = extra_json
+            .as_ref()
+            .and_then(|v| v["reply_mid"].as_i64())
+            .filter(|&mid| mid > 0);
+        let reply_uname = if reply_mid.is_some() {
+            extra_json
+                .as_ref()
+                .and_then(|v| v["reply_uname"].as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        } else {
+            None
+        };
 
         let is_admin = sender_arr.and_then(|a| a.get(2)).and_then(Value::as_i64) == Some(1);
 
@@ -418,11 +511,15 @@ pub fn parse_live_command(json: &Value, self_uid: i64) -> Option<LiveEvent> {
             is_admin,
             color_rgb,
             is_self: self_uid > 0 && uid == self_uid,
+            dmid,
+            reply_mid,
+            reply_uname,
         });
     }
 
     if cmd.starts_with("SUPER_CHAT_MESSAGE") {
         let data = &json["data"];
+        let uid = data["uid"].as_i64().unwrap_or(0);
         let uname = data["user_info"]["uname"]
             .as_str()
             .unwrap_or("观众")
@@ -432,6 +529,7 @@ pub fn parse_live_command(json: &Value, self_uid: i64) -> Option<LiveEvent> {
         if !text.is_empty() {
             return Some(LiveEvent::SuperChat {
                 time,
+                uid,
                 uname,
                 price,
                 text,
@@ -441,6 +539,7 @@ pub fn parse_live_command(json: &Value, self_uid: i64) -> Option<LiveEvent> {
 
     if cmd.starts_with("SEND_GIFT") {
         let data = &json["data"];
+        let uid = data["uid"].as_i64().unwrap_or(0);
         let uname = data["uname"].as_str().unwrap_or("观众").to_string();
         let action = data["action"].as_str().unwrap_or("投喂").to_string();
         let gift_name = data["giftName"]
@@ -451,6 +550,7 @@ pub fn parse_live_command(json: &Value, self_uid: i64) -> Option<LiveEvent> {
         let num = data["num"].as_u64().unwrap_or(1).max(1);
         return Some(LiveEvent::Gift {
             time,
+            uid,
             uname,
             action,
             gift_name,
@@ -460,6 +560,7 @@ pub fn parse_live_command(json: &Value, self_uid: i64) -> Option<LiveEvent> {
 
     if cmd.starts_with("COMBO_SEND") {
         let data = &json["data"];
+        let uid = data["uid"].as_i64().unwrap_or(0);
         let uname = data["uname"].as_str().unwrap_or("观众").to_string();
         let action = data["action"].as_str().unwrap_or("连击投喂").to_string();
         let gift_name = data["gift_name"]
@@ -474,6 +575,7 @@ pub fn parse_live_command(json: &Value, self_uid: i64) -> Option<LiveEvent> {
             .max(1);
         return Some(LiveEvent::Gift {
             time,
+            uid,
             uname,
             action,
             gift_name,
@@ -483,11 +585,13 @@ pub fn parse_live_command(json: &Value, self_uid: i64) -> Option<LiveEvent> {
 
     if cmd == "GUARD_BUY" {
         let data = &json["data"];
+        let uid = data["uid"].as_i64().unwrap_or(0);
         let uname = data["username"].as_str().unwrap_or("观众").to_string();
         let guard_name = data["gift_name"].as_str().unwrap_or("舰长").to_string();
         let num = data["num"].as_u64().unwrap_or(1).max(1);
         return Some(LiveEvent::GuardBuy {
             time,
+            uid,
             uname,
             guard_name,
             num,
@@ -496,6 +600,7 @@ pub fn parse_live_command(json: &Value, self_uid: i64) -> Option<LiveEvent> {
 
     if cmd == "INTERACT_WORD" {
         let data = &json["data"];
+        let uid = data["uid"].as_i64().unwrap_or(0);
         let uname = data["uname"]
             .as_str()
             .filter(|s| !s.is_empty())?
@@ -522,6 +627,7 @@ pub fn parse_live_command(json: &Value, self_uid: i64) -> Option<LiveEvent> {
             });
         return Some(LiveEvent::Interact {
             time,
+            uid,
             uname,
             kind,
             medal,
@@ -530,12 +636,13 @@ pub fn parse_live_command(json: &Value, self_uid: i64) -> Option<LiveEvent> {
 
     if cmd.starts_with("INTERACT_WORD_V2") {
         let b64_pb = json["data"]["pb"].as_str()?;
-        let (uname, kind, medal) = decode_interact_word_v2(b64_pb)?;
+        let decoded = decode_interact_word_v2(b64_pb)?;
         return Some(LiveEvent::Interact {
             time,
-            uname,
-            kind,
-            medal,
+            uid: decoded.uid,
+            uname: decoded.uname,
+            kind: decoded.kind,
+            medal: decoded.medal,
         });
     }
 
@@ -911,9 +1018,63 @@ mod tests {
         pb.extend_from_slice(&[0x28, 1]); // msg_type = 1 (Enter)
 
         let b64 = general_purpose::STANDARD.encode(&pb);
-        let (uname, kind, medal) = decode_interact_word_v2(&b64).unwrap();
-        assert_eq!(uname, "路人甲");
-        assert_eq!(kind, InteractKind::Enter);
-        assert!(medal.is_none());
+        let decoded = decode_interact_word_v2(&b64).unwrap();
+        assert_eq!(decoded.uid, 100);
+        assert_eq!(decoded.uname, "路人甲");
+        assert_eq!(decoded.kind, InteractKind::Enter);
+        assert!(decoded.medal.is_none());
+    }
+
+    #[test]
+    fn parse_danmaku_extracts_dmid_and_reply_metadata() {
+        let extra = serde_json::json!({
+            "id_str": "dmid-998877",
+            "reply_mid": 778899,
+            "reply_uname": "被提及观众",
+            "show_reply": true
+        })
+        .to_string();
+        let mut meta = vec![serde_json::json!(0); 16];
+        meta[3] = serde_json::json!(16777215);
+        meta[15] = serde_json::json!({
+            "extra": extra,
+            "user": { "uid": 556677, "base": { "name": "发送者真名" } }
+        });
+        let cmd = serde_json::json!({
+            "cmd": "DANMU_MSG",
+            "info": [
+                meta,
+                "你好呀",
+                [0, "发*名", 0],
+                [],
+                [],
+                [],
+                0,
+                0
+            ]
+        });
+
+        let ev = parse_live_command(&cmd, 778899).unwrap();
+        match ev {
+            LiveEvent::Danmaku {
+                uid,
+                uname,
+                text,
+                dmid,
+                reply_mid,
+                reply_uname,
+                is_self,
+                ..
+            } => {
+                assert_eq!(uid, 556677);
+                assert_eq!(uname, "发送者真名");
+                assert_eq!(text, "你好呀");
+                assert_eq!(dmid.as_deref(), Some("dmid-998877"));
+                assert_eq!(reply_mid, Some(778899));
+                assert_eq!(reply_uname.as_deref(), Some("被提及观众"));
+                assert!(!is_self);
+            }
+            _ => panic!("expected Danmaku"),
+        }
     }
 }

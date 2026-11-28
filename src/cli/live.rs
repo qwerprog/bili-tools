@@ -791,6 +791,7 @@ fn build_room_initial_context(
     history_limit: u32,
 ) -> Result<crate::ui::live_chat::RoomInitialContext> {
     let room_info = crate::api::live::get_room_info(canonical_id)?;
+    let anchor_uid = room_info["uid"].as_i64().unwrap_or(0);
     let anchor_name = crate::api::live::get_anchor_in_room(canonical_id)
         .ok()
         .and_then(|d| d["info"]["uname"].as_str().map(str::to_string))
@@ -827,6 +828,10 @@ fn build_room_initial_context(
                 .nth(1)
                 .unwrap_or(raw_tl)
                 .to_string();
+            let uid = item["uid"]
+                .as_i64()
+                .or_else(|| item["user"]["uid"].as_i64())
+                .unwrap_or(0);
             let nick = item["nickname"]
                 .as_str()
                 .filter(|s| !s.is_empty())
@@ -835,7 +840,12 @@ fn build_room_initial_context(
                 .to_string();
             let text = item["text"].as_str().unwrap_or("").to_string();
             if !text.is_empty() {
-                history_items.push((hhmmss, nick, text));
+                history_items.push(crate::ui::live_chat::HistoryDanmaku {
+                    time: hhmmss,
+                    uid,
+                    uname: nick,
+                    text,
+                });
             }
         }
     }
@@ -844,6 +854,7 @@ fn build_room_initial_context(
         room_id: canonical_id,
         title,
         area_name,
+        anchor_uid,
         anchor_name,
         is_live,
         online,

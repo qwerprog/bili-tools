@@ -366,7 +366,7 @@ pub enum LiveCommands {
         #[arg(value_name = "ROOM")]
         room: Option<String>,
 
-        /// 初始隐藏观众进房提示消息（可在界面内按 Ctrl+T 或输入 /enter 随时切换）
+        /// 初始隐藏观众进房提示消息（可在界面内按 Ctrl+T 随时切换）
         #[arg(long)]
         no_enter: bool,
 

@@ -1,12 +1,16 @@
+use crate::api::live::LiveDanmakuReply;
 use crate::auth::cookies::Cookies;
 use crate::cli::output::{is_json, is_quiet};
 use crate::error::{BiliLiveError, Result};
 use crate::live::ws::{InteractKind, LiveEvent, now_hhmmss, spawn_live_ws_listener};
-use crate::ui::components::{slice_input_window, wrap_to_width};
+use crate::ui::components::{slice_input_window, truncate_ansi_to_width, wrap_to_width};
 use crate::ui::theme::{BILI_CYAN, BILI_PINK, color_enabled};
 use crate::utils::string::{display_width, pad_to_width, truncate_to_width};
 use crossterm::cursor::{Hide, MoveTo, Show};
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags,
+    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+};
 use crossterm::style::{Color, Stylize};
 use crossterm::terminal::{
     Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -20,64 +24,106 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 const MAX_CHAT_ITEMS: usize = 800;
+const MAX_MENTION_USERS: usize = 300;
+const MAX_PICKER_ROWS: usize = 6;
+const MAX_INPUT_HISTORY: usize = 100;
 const DANMAKU_CHAR_LIMIT: usize = 30;
 
 /// RAII 守卫：无论正常退出还是异常中断，自动退出备用屏幕并恢复终端光标与 Cooked 模式
-struct TerminalGuard;
+struct TerminalGuard {
+    kb_enhanced: bool,
+}
 
 impl TerminalGuard {
     fn enter() -> Result<Self> {
         enable_raw_mode().map_err(BiliLiveError::Io)?;
         let mut stdout = std::io::stdout();
-        execute!(stdout, EnterAlternateScreen, Clear(ClearType::All), Show)
-            .map_err(BiliLiveError::Io)?;
+        if let Err(err) = execute!(stdout, EnterAlternateScreen, Clear(ClearType::All), Show) {
+            let _ = disable_raw_mode();
+            return Err(BiliLiveError::Io(err));
+        }
         crate::utils::interrupt::set_alt_screen_active(true);
-        Ok(Self)
+        let kb_enhanced = crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false)
+            && execute!(
+                stdout,
+                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+            )
+            .is_ok();
+        if kb_enhanced {
+            crate::utils::interrupt::set_kb_enhancement_active(true);
+        }
+        Ok(Self { kb_enhanced })
     }
 }
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
-        crate::utils::interrupt::set_alt_screen_active(false);
         let mut stdout = std::io::stdout();
+        if self.kb_enhanced {
+            let _ = execute!(stdout, PopKeyboardEnhancementFlags);
+        }
         let _ = execute!(stdout, Show, LeaveAlternateScreen);
         let _ = disable_raw_mode();
+        crate::utils::interrupt::set_kb_enhancement_active(false);
+        crate::utils::interrupt::set_alt_screen_active(false);
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum ChatSubmission {
-    Empty,
-    Quit,
-    Clear,
-    ToggleEnter,
-    Help,
-    UnknownCommand(String),
-    SendDanmaku(String),
+fn is_ctrl_char(code: KeyCode, modifiers: KeyModifiers, target: char) -> bool {
+    modifiers.contains(KeyModifiers::CONTROL)
+        && !modifiers.contains(KeyModifiers::ALT)
+        && matches!(code, KeyCode::Char(c) if c.eq_ignore_ascii_case(&target))
 }
 
-fn parse_chat_submission(trimmed: &str) -> ChatSubmission {
-    if trimmed.is_empty() {
-        return ChatSubmission::Empty;
+fn is_alt_char(code: KeyCode, modifiers: KeyModifiers, target: char) -> bool {
+    modifiers.contains(KeyModifiers::ALT)
+        && !modifiers.contains(KeyModifiers::CONTROL)
+        && matches!(code, KeyCode::Char(c) if c.eq_ignore_ascii_case(&target))
+}
+
+fn is_alt_less(code: KeyCode, modifiers: KeyModifiers) -> bool {
+    if !modifiers.contains(KeyModifiers::ALT) || modifiers.contains(KeyModifiers::CONTROL) {
+        return false;
     }
-    if let Some(rest) = trimmed.strip_prefix("//") {
-        return ChatSubmission::SendDanmaku(format!("/{rest}"));
+    match code {
+        KeyCode::Char('<') => true,
+        // Kitty/Ghostty/WezTerm/Foot/Alacritty 在 DISAMBIGUATE_ESCAPE_CODES 下上报未换档键码
+        KeyCode::Char(',') => modifiers.contains(KeyModifiers::SHIFT),
+        _ => false,
     }
-    if trimmed.starts_with('/') {
-        let cmd = trimmed
-            .split_whitespace()
-            .next()
-            .unwrap_or(trimmed)
-            .to_ascii_lowercase();
-        return match cmd.as_str() {
-            "/q" | "/quit" | "/exit" => ChatSubmission::Quit,
-            "/clear" | "/cls" => ChatSubmission::Clear,
-            "/enter" => ChatSubmission::ToggleEnter,
-            "/help" | "/?" | "/h" => ChatSubmission::Help,
-            _ => ChatSubmission::UnknownCommand(cmd),
-        };
+}
+
+fn is_alt_greater(code: KeyCode, modifiers: KeyModifiers) -> bool {
+    if !modifiers.contains(KeyModifiers::ALT) || modifiers.contains(KeyModifiers::CONTROL) {
+        return false;
     }
-    ChatSubmission::SendDanmaku(trimmed.to_string())
+    match code {
+        KeyCode::Char('>') => true,
+        // Kitty/Ghostty/WezTerm/Foot/Alacritty 在 DISAMBIGUATE_ESCAPE_CODES 下上报未换档键码
+        KeyCode::Char('.') => modifiers.contains(KeyModifiers::SHIFT),
+        _ => false,
+    }
+}
+
+fn is_help_shortcut(code: KeyCode, modifiers: KeyModifiers) -> bool {
+    if !modifiers.contains(KeyModifiers::CONTROL) || modifiers.contains(KeyModifiers::ALT) {
+        return false;
+    }
+    match code {
+        // 支持 Kitty/CSI-u 协议下的 Ctrl+Shift+? / Ctrl+? / Ctrl+/
+        KeyCode::Char('?' | '/') => true,
+        // 兼容传统终端：Ctrl+/ (0x1F) 会被 crossterm 解析为 Ctrl+7 或 Ctrl+_
+        KeyCode::Char('7' | '_') => true,
+        _ => false,
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct HistoryDanmaku {
+    pub time: String,
+    pub uid: i64,
+    pub uname: String,
+    pub text: String,
 }
 
 #[derive(Debug, Clone)]
@@ -85,15 +131,338 @@ pub struct RoomInitialContext {
     pub room_id: i64,
     pub title: String,
     pub area_name: String,
+    pub anchor_uid: i64,
     pub anchor_name: String,
     pub is_live: bool,
     pub online: u64,
-    pub history_items: Vec<(String, String, String)>, // (hh:mm:ss, nickname, text)
+    pub history_items: Vec<HistoryDanmaku>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum MentionPriority {
+    Enter = 0,
+    Active = 1,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MentionCandidate {
+    uid: i64,
+    uname: String,
+    priority: MentionPriority,
+    tag: &'static str,
+    is_anchor: bool,
+    last_dmid: Option<String>,
+    last_seq: u64,
+}
+
+#[derive(Debug, Default)]
+struct MentionDirectory {
+    entries: Vec<MentionCandidate>,
+    seq: u64,
+    anchor_uid: i64,
+    self_uid: i64,
+}
+
+impl MentionDirectory {
+    fn new(anchor_uid: i64, self_uid: i64) -> Self {
+        Self {
+            entries: Vec::new(),
+            seq: 0,
+            anchor_uid,
+            self_uid,
+        }
+    }
+
+    fn set_self_uid(&mut self, uid: i64) {
+        if uid > 0 {
+            self.self_uid = uid;
+            self.entries.retain(|e| e.uid != uid);
+        }
+    }
+
+    fn record(
+        &mut self,
+        uid: i64,
+        uname: &str,
+        priority: MentionPriority,
+        tag: &'static str,
+        dmid: Option<String>,
+    ) {
+        let clean_name = uname.trim();
+        if clean_name.is_empty() || (uid == 0 && clean_name == "观众") {
+            return;
+        }
+        if self.self_uid > 0 && uid == self.self_uid {
+            return;
+        }
+
+        let is_anchor = tag == "主播" || (self.anchor_uid > 0 && uid == self.anchor_uid);
+        self.seq = self.seq.saturating_add(1);
+        let seq = self.seq;
+
+        let existing_idx = self.entries.iter().position(|e| {
+            (uid > 0 && e.uid == uid)
+                || ((uid == 0 || e.uid == 0) && e.uname.eq_ignore_ascii_case(clean_name))
+        });
+
+        if let Some(idx) = existing_idx {
+            let entry = &mut self.entries[idx];
+            if entry.uid == 0 && uid > 0 {
+                entry.uid = uid;
+            }
+            if !clean_name.contains('*') || entry.uname.contains('*') {
+                entry.uname = clean_name.to_string();
+            }
+            if is_anchor {
+                entry.is_anchor = true;
+                entry.tag = "主播";
+            }
+            if priority >= entry.priority {
+                entry.priority = priority;
+                if !entry.is_anchor {
+                    entry.tag = tag;
+                }
+                entry.last_seq = seq;
+            }
+            if dmid.is_some() {
+                entry.last_dmid = dmid;
+            }
+            return;
+        }
+
+        self.entries.push(MentionCandidate {
+            uid,
+            uname: clean_name.to_string(),
+            priority,
+            tag: if is_anchor { "主播" } else { tag },
+            is_anchor,
+            last_dmid: dmid,
+            last_seq: seq,
+        });
+
+        if self.entries.len() > MAX_MENTION_USERS
+            && let Some((evict_idx, _)) = self
+                .entries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, c)| (c.is_anchor, c.priority, c.last_seq))
+        {
+            self.entries.remove(evict_idx);
+        }
+    }
+
+    fn query(&self, keyword: &str) -> Vec<MentionCandidate> {
+        let q = keyword.to_lowercase();
+        let numeric_q = !q.is_empty() && q.chars().all(|c| c.is_ascii_digit());
+        let mut matched: Vec<MentionCandidate> = self
+            .entries
+            .iter()
+            .filter(|c| {
+                if q.is_empty() {
+                    return true;
+                }
+                c.uname.to_lowercase().contains(&q)
+                    || (numeric_q && c.uid > 0 && c.uid.to_string().contains(&q))
+            })
+            .cloned()
+            .collect();
+
+        matched.sort_by(|a, b| {
+            let a_prefix = !q.is_empty() && a.uname.to_lowercase().starts_with(&q);
+            let b_prefix = !q.is_empty() && b.uname.to_lowercase().starts_with(&q);
+            b_prefix
+                .cmp(&a_prefix)
+                .then_with(|| b.priority.cmp(&a.priority))
+                .then_with(|| b.last_seq.cmp(&a.last_seq))
+        });
+        matched
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReplyTarget {
+    uid: i64,
+    uname: String,
+    dmid: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MentionPicker {
+    at_idx: usize,
+    selected: usize,
+}
+
+fn picker_query(input_chars: &[char], cursor_idx: usize, picker: &MentionPicker) -> Option<String> {
+    if picker.at_idx < input_chars.len()
+        && input_chars[picker.at_idx] == '@'
+        && cursor_idx > picker.at_idx
+        && cursor_idx <= input_chars.len()
+    {
+        let slice = &input_chars[picker.at_idx + 1..cursor_idx];
+        // `@` 后紧跟空白（如 "@ "）视为普通文本输入，立即关闭候选浮层
+        if slice.first().is_some_and(|ch| ch.is_whitespace()) {
+            return None;
+        }
+        Some(slice.iter().collect())
+    } else {
+        None
+    }
+}
+
+fn sync_mention_picker(
+    picker: &mut Option<MentionPicker>,
+    input_chars: &[char],
+    cursor_idx: usize,
+    directory: &MentionDirectory,
+) -> (String, Vec<MentionCandidate>) {
+    let Some(p) = picker.as_mut() else {
+        return (String::new(), Vec::new());
+    };
+    let Some(query) = picker_query(input_chars, cursor_idx, p) else {
+        *picker = None;
+        return (String::new(), Vec::new());
+    };
+    let candidates = directory.query(&query);
+    if candidates.is_empty() {
+        // 查询包含空白且无任何匹配（如 "@Alice hello"）时自动关闭浮层，避免卡在"暂无匹配观众"
+        if query.chars().any(char::is_whitespace) {
+            *picker = None;
+            return (String::new(), Vec::new());
+        }
+        p.selected = 0;
+    } else if p.selected >= candidates.len() {
+        p.selected = candidates.len() - 1;
+    }
+    (query, candidates)
+}
+
+fn accept_mention_candidate(
+    candidate: &MentionCandidate,
+    picker: &mut Option<MentionPicker>,
+    reply_target: &mut Option<ReplyTarget>,
+    input_chars: &mut Vec<char>,
+    cursor_idx: &mut usize,
+) {
+    let Some(p) = picker.take() else {
+        return;
+    };
+    if p.at_idx < input_chars.len() && *cursor_idx >= p.at_idx && *cursor_idx <= input_chars.len() {
+        input_chars.drain(p.at_idx..*cursor_idx);
+        *cursor_idx = p.at_idx;
+    }
+    if candidate.uid > 0 {
+        *reply_target = Some(ReplyTarget {
+            uid: candidate.uid,
+            uname: candidate.uname.clone(),
+            dmid: candidate.last_dmid.clone(),
+        });
+    } else {
+        // 切换至无 UID 兜底用户时必须清空旧原生回复目标，避免误发旧用户的 reply_mid
+        *reply_target = None;
+        let fallback: Vec<char> = format!("@{} ", candidate.uname).chars().collect();
+        let ins_len = fallback.len();
+        input_chars.splice(*cursor_idx..*cursor_idx, fallback);
+        *cursor_idx += ins_len;
+    }
+}
+
+/// 处理 `@` 浮层打开时的 Enter：有匹配则采纳选中项，0 匹配则仅关闭浮层而不立即发送残缺文本
+fn handle_mention_picker_enter(
+    picker: &mut Option<MentionPicker>,
+    reply_target: &mut Option<ReplyTarget>,
+    input_chars: &mut Vec<char>,
+    cursor_idx: &mut usize,
+    directory: &MentionDirectory,
+    input_history: &mut InputHistory,
+) -> bool {
+    if picker.is_none() {
+        return false;
+    }
+    let (_, cands) = sync_mention_picker(picker, input_chars, *cursor_idx, directory);
+    if let Some(sel) = picker.as_ref().and_then(|p| cands.get(p.selected)) {
+        accept_mention_candidate(sel, picker, reply_target, input_chars, cursor_idx);
+        input_history.reset_nav();
+    } else {
+        *picker = None;
+    }
+    true
+}
+
+fn should_open_mention_picker(input_chars: &[char], inserted_at_idx: usize) -> bool {
+    inserted_at_idx == 0
+        || input_chars
+            .get(inserted_at_idx.saturating_sub(1))
+            .is_some_and(|ch| ch.is_whitespace())
+}
+
+#[derive(Debug, Default)]
+struct InputHistory {
+    entries: VecDeque<String>,
+    cursor: Option<usize>,
+    draft: String,
+}
+
+impl InputHistory {
+    fn push(&mut self, text: &str) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if self.entries.back().is_none_or(|last| last != trimmed) {
+            if self.entries.len() >= MAX_INPUT_HISTORY {
+                self.entries.pop_front();
+            }
+            self.entries.push_back(trimmed.to_string());
+        }
+        self.reset_nav();
+    }
+
+    fn reset_nav(&mut self) {
+        self.cursor = None;
+        self.draft.clear();
+    }
+
+    fn prev(&mut self, input_chars: &mut Vec<char>, cursor_idx: &mut usize) -> bool {
+        if self.entries.is_empty() {
+            return false;
+        }
+        let next_idx = match self.cursor {
+            None => {
+                self.draft = input_chars.iter().collect();
+                self.entries.len() - 1
+            }
+            Some(0) => return false,
+            Some(idx) => idx - 1,
+        };
+        self.cursor = Some(next_idx);
+        *input_chars = self.entries[next_idx].chars().collect();
+        *cursor_idx = input_chars.len();
+        true
+    }
+
+    fn next(&mut self, input_chars: &mut Vec<char>, cursor_idx: &mut usize) -> bool {
+        let Some(idx) = self.cursor else {
+            return false;
+        };
+        if idx + 1 < self.entries.len() {
+            let next_idx = idx + 1;
+            self.cursor = Some(next_idx);
+            *input_chars = self.entries[next_idx].chars().collect();
+            *cursor_idx = input_chars.len();
+        } else {
+            self.cursor = None;
+            let draft = std::mem::take(&mut self.draft);
+            *input_chars = draft.chars().collect();
+            *cursor_idx = input_chars.len();
+        }
+        true
+    }
 }
 
 #[derive(Debug, Clone)]
 enum FeedItemKind {
     Danmaku {
+        uid: i64,
         uname: String,
         text: String,
         medal: Option<(String, u32)>,
@@ -101,24 +470,32 @@ enum FeedItemKind {
         is_admin: bool,
         is_self: bool,
         color_rgb: u32,
+        dmid: Option<String>,
+        reply_mid: Option<i64>,
+        reply_uname: Option<String>,
+        mentions_self: bool,
     },
     SuperChat {
+        uid: i64,
         uname: String,
         price: i64,
         text: String,
     },
     Gift {
+        uid: i64,
         uname: String,
         action: String,
         gift_name: String,
         num: u64,
     },
     GuardBuy {
+        uid: i64,
         uname: String,
         guard_name: String,
         num: u64,
     },
     Interact {
+        uid: i64,
         uname: String,
         kind: InteractKind,
         medal: Option<(String, u32)>,
@@ -131,6 +508,7 @@ enum FeedItemKind {
 
 #[derive(Debug, Clone)]
 struct FeedItem {
+    id: u64,
     time: String,
     kind: FeedItemKind,
 }
@@ -145,12 +523,278 @@ impl FeedItem {
             }
         )
     }
+
+    fn is_visible(&self, show_enter: bool) -> bool {
+        show_enter || !self.is_enter_event()
+    }
+
+    fn reply_info(&self, self_uid: i64) -> Option<ReplyTarget> {
+        match &self.kind {
+            FeedItemKind::Danmaku {
+                uid,
+                uname,
+                is_self,
+                dmid,
+                ..
+            } => {
+                if *is_self || (self_uid > 0 && *uid == self_uid) {
+                    return None;
+                }
+                let clean = uname.trim();
+                if clean.is_empty() || (*uid == 0 && clean == "观众") {
+                    return None;
+                }
+                Some(ReplyTarget {
+                    uid: *uid,
+                    uname: clean.to_string(),
+                    dmid: dmid.clone(),
+                })
+            }
+            FeedItemKind::SuperChat { uid, uname, .. }
+            | FeedItemKind::Gift { uid, uname, .. }
+            | FeedItemKind::GuardBuy { uid, uname, .. }
+            | FeedItemKind::Interact { uid, uname, .. } => {
+                if self_uid > 0 && *uid == self_uid {
+                    return None;
+                }
+                let clean = uname.trim();
+                if clean.is_empty() || (*uid == 0 && clean == "观众") {
+                    return None;
+                }
+                Some(ReplyTarget {
+                    uid: *uid,
+                    uname: clean.to_string(),
+                    dmid: None,
+                })
+            }
+            FeedItemKind::System { .. } => None,
+        }
+    }
+}
+
+fn step_feed_selection(
+    feed: &VecDeque<FeedItem>,
+    selected_id: &mut Option<u64>,
+    move_older: bool,
+    show_enter: bool,
+    self_uid: i64,
+    visible_id_range: Option<(u64, u64)>,
+) -> Option<ReplyTarget> {
+    let selectable: Vec<&FeedItem> = feed
+        .iter()
+        .filter(|item| item.is_visible(show_enter) && item.reply_info(self_uid).is_some())
+        .collect();
+    if selectable.is_empty() {
+        *selected_id = None;
+        return None;
+    }
+
+    let cur_pos = selected_id.and_then(|id| selectable.iter().position(|item| item.id == id));
+    let next_pos = match cur_pos {
+        Some(idx) => {
+            if move_older {
+                Some(idx.saturating_sub(1))
+            } else if idx + 1 < selectable.len() {
+                Some(idx + 1)
+            } else {
+                None // 已在最新一条，继续向下则退出选中状态
+            }
+        }
+        None => {
+            if let Some((vis_first, vis_last)) = visible_id_range {
+                // 用户已向上回看时，从当前视口内的可见评论起选，而非直接跳回底部最新一条
+                if move_older {
+                    selectable
+                        .iter()
+                        .rposition(|item| item.id >= vis_first && item.id <= vis_last)
+                        .or_else(|| selectable.iter().rposition(|item| item.id < vis_first))
+                        .or_else(|| selectable.iter().position(|item| item.id > vis_last))
+                } else {
+                    selectable
+                        .iter()
+                        .position(|item| item.id >= vis_first && item.id <= vis_last)
+                        .or_else(|| selectable.iter().position(|item| item.id > vis_last))
+                }
+            } else if move_older {
+                Some(selectable.len() - 1)
+            } else {
+                None
+            }
+        }
+    };
+
+    *selected_id = next_pos.map(|idx| selectable[idx].id);
+    next_pos.and_then(|idx| selectable[idx].reply_info(self_uid))
+}
+
+fn backward_word_idx(chars: &[char], mut idx: usize) -> usize {
+    while idx > 0 && chars[idx - 1].is_whitespace() {
+        idx -= 1;
+    }
+    while idx > 0 && !chars[idx - 1].is_whitespace() {
+        idx -= 1;
+    }
+    idx
+}
+
+fn forward_word_idx(chars: &[char], mut idx: usize) -> usize {
+    let len = chars.len();
+    while idx < len && chars[idx].is_whitespace() {
+        idx += 1;
+    }
+    while idx < len && !chars[idx].is_whitespace() {
+        idx += 1;
+    }
+    idx
+}
+
+fn kill_word_forward(chars: &mut Vec<char>, cursor_idx: usize) -> bool {
+    let end = forward_word_idx(chars, cursor_idx);
+    if end > cursor_idx {
+        chars.drain(cursor_idx..end);
+        true
+    } else {
+        false
+    }
+}
+
+fn apply_reply_target(
+    target: ReplyTarget,
+    reply_target: &mut Option<ReplyTarget>,
+    input_chars: &mut Vec<char>,
+    cursor_idx: &mut usize,
+) {
+    if target.uid > 0 {
+        *reply_target = Some(target);
+    } else {
+        // 切换至无 UID 兜底用户时必须清空旧原生回复目标，避免误发旧用户的 reply_mid
+        *reply_target = None;
+        let prefix = format!("@{} ", target.uname);
+        let current: String = input_chars.iter().collect();
+        if !current.starts_with(&prefix) {
+            let prefix_chars: Vec<char> = prefix.chars().collect();
+            let add_len = prefix_chars.len();
+            input_chars.splice(0..0, prefix_chars);
+            *cursor_idx += add_len;
+        }
+    }
+}
+
+const SELF_ECHO_TTL: Duration = Duration::from_secs(8);
+const INFLIGHT_SELF_ECHO_TTL: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Clone)]
+struct PendingSelfEcho {
+    send_id: u64,
+    text: String,
+    updated_at: Instant,
+    ws_seen: bool,
+    http_done: bool,
+}
+
+/// 协调本地弹幕回显与 WebSocket `is_self` 广播的竞态，无论 HTTP 先返回还是 WS 先到达都只显示一次
+#[derive(Debug, Default)]
+struct SelfEchoTracker {
+    entries: VecDeque<PendingSelfEcho>,
+}
+
+impl SelfEchoTracker {
+    fn purge_expired(&mut self, now: Instant) {
+        self.entries.retain(|e| {
+            let ttl = if e.http_done {
+                SELF_ECHO_TTL
+            } else {
+                INFLIGHT_SELF_ECHO_TTL
+            };
+            now.saturating_duration_since(e.updated_at) < ttl
+        });
+    }
+
+    fn on_send_start(&mut self, send_id: u64, text: String, now: Instant) {
+        self.purge_expired(now);
+        self.entries.push_back(PendingSelfEcho {
+            send_id,
+            text,
+            updated_at: now,
+            ws_seen: false,
+            http_done: false,
+        });
+    }
+
+    /// HTTP 发送成功回执：返回 true 表示需要插入本地回显，false 表示 WS 广播已先展示过
+    fn on_http_done(&mut self, send_id: u64, now: Instant) -> bool {
+        self.purge_expired(now);
+        if let Some(pos) = self.entries.iter().position(|e| e.send_id == send_id) {
+            if self.entries[pos].ws_seen {
+                self.entries.remove(pos);
+                return false;
+            }
+            self.entries[pos].http_done = true;
+            self.entries[pos].updated_at = now;
+            return true;
+        }
+        true
+    }
+
+    fn on_http_err(&mut self, send_id: u64) {
+        if let Some(pos) = self.entries.iter().position(|e| e.send_id == send_id)
+            && let Some(removed) = self.entries.remove(pos)
+            && removed.ws_seen
+        {
+            // 失败的请求不可能产生服务端广播，将已记录的 ws_seen 归还给同文案的其余在途请求
+            if let Some(done_pos) = self
+                .entries
+                .iter()
+                .position(|e| e.text == removed.text && e.http_done && !e.ws_seen)
+            {
+                self.entries.remove(done_pos);
+            } else if let Some(sibling) = self
+                .entries
+                .iter_mut()
+                .find(|e| e.text == removed.text && !e.ws_seen)
+            {
+                sibling.ws_seen = true;
+                sibling.updated_at = removed.updated_at;
+            }
+        }
+    }
+
+    /// 收到 WS `is_self` 广播：返回 true 表示展示此条 WS 事件，false 表示已被本地回显覆盖
+    fn on_ws_self_danmaku(&mut self, text: &str, now: Instant) -> bool {
+        self.purge_expired(now);
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .position(|e| e.text == text && e.http_done && !e.ws_seen)
+        {
+            self.entries.remove(pos);
+            return false;
+        }
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .position(|e| e.text == text && !e.ws_seen)
+        {
+            self.entries[pos].ws_seen = true;
+            self.entries[pos].updated_at = now;
+            return true;
+        }
+        true
+    }
 }
 
 enum UiMsg {
     Live(LiveEvent),
-    SendDone { text: String },
-    SendErr { err: String },
+    SendDone {
+        send_id: u64,
+        text: String,
+        reply_mid: Option<i64>,
+        reply_uname: Option<String>,
+    },
+    SendErr {
+        send_id: u64,
+        err: String,
+    },
 }
 
 /// 流式监听模式 (`bit live danmaku [ROOM] -f`)：持续输出弹幕流或 NDJSON 事件流
@@ -265,6 +909,19 @@ pub fn run_follow_stream(
     Ok(())
 }
 
+fn format_reply_tag(reply_mid: Option<i64>, reply_uname: Option<&str>, text: &str) -> Option<String> {
+    let target = match reply_uname.filter(|s| !s.is_empty()) {
+        Some(name) => name.to_string(),
+        None => format!("UID:{}", reply_mid.filter(|&m| m > 0)?),
+    };
+    let tag = format!("@{target}");
+    if text.starts_with(&tag) {
+        None
+    } else {
+        Some(tag)
+    }
+}
+
 fn format_follow_line(ev: &LiveEvent, use_color: bool) -> Option<String> {
     match ev {
         LiveEvent::Danmaku {
@@ -274,12 +931,19 @@ fn format_follow_line(ev: &LiveEvent, use_color: bool) -> Option<String> {
             medal,
             guard_level,
             is_admin,
+            reply_mid,
+            reply_uname,
             ..
         } => {
             let badge = build_plain_badge(*guard_level, *is_admin, medal.as_ref());
+            let reply_tag = format_reply_tag(*reply_mid, reply_uname.as_deref(), text);
             if use_color {
+                let reply_part = reply_tag
+                    .as_deref()
+                    .map(|t| format!("{} ", t.with(BILI_CYAN)))
+                    .unwrap_or_default();
                 Some(format!(
-                    "  {} {}{} {}",
+                    "  {} {}{} {reply_part}{text}",
                     time.as_str().dark_grey(),
                     if badge.is_empty() {
                         String::new()
@@ -287,12 +951,17 @@ fn format_follow_line(ev: &LiveEvent, use_color: bool) -> Option<String> {
                         format!("{} ", badge.with(BILI_CYAN))
                     },
                     format!("{uname}:").bold(),
-                    text
                 ))
-            } else if badge.is_empty() {
-                Some(format!("  {time} {uname}: {text}"))
             } else {
-                Some(format!("  {time} {badge} {uname}: {text}"))
+                let reply_part = reply_tag
+                    .as_deref()
+                    .map(|t| format!("{t} "))
+                    .unwrap_or_default();
+                if badge.is_empty() {
+                    Some(format!("  {time} {uname}: {reply_part}{text}"))
+                } else {
+                    Some(format!("  {time} {badge} {uname}: {reply_part}{text}"))
+                }
             }
         }
         LiveEvent::SuperChat {
@@ -300,6 +969,7 @@ fn format_follow_line(ev: &LiveEvent, use_color: bool) -> Option<String> {
             uname,
             price,
             text,
+            ..
         } => {
             if use_color {
                 Some(format!(
@@ -319,6 +989,7 @@ fn format_follow_line(ev: &LiveEvent, use_color: bool) -> Option<String> {
             action,
             gift_name,
             num,
+            ..
         } => {
             if use_color {
                 Some(format!(
@@ -336,6 +1007,7 @@ fn format_follow_line(ev: &LiveEvent, use_color: bool) -> Option<String> {
             uname,
             guard_name,
             num,
+            ..
         } => {
             if use_color {
                 Some(format!(
@@ -409,29 +1081,68 @@ pub fn run_live_chat_tui(
 
     let _ws_handle = spawn_live_ws_listener(ctx.room_id, cookies.clone(), stop_flag.clone(), ws_tx);
 
+    let mut self_uid = cookies
+        .as_ref()
+        .and_then(|c| c.dede_user_id.trim().parse::<i64>().ok())
+        .filter(|&id| id > 0)
+        .unwrap_or(0);
+    let mut self_uname: Option<String> =
+        if self_uid > 0 && self_uid == ctx.anchor_uid && !ctx.anchor_name.is_empty() {
+            Some(ctx.anchor_name.clone())
+        } else {
+            None
+        };
+
+    let mut mention_dir = MentionDirectory::new(ctx.anchor_uid, self_uid);
+    if !ctx.anchor_name.is_empty() {
+        mention_dir.record(
+            ctx.anchor_uid,
+            &ctx.anchor_name,
+            MentionPriority::Active,
+            "主播",
+            None,
+        );
+    }
+
+    let mut next_feed_id: u64 = 1;
     let mut feed: VecDeque<FeedItem> = VecDeque::with_capacity(MAX_CHAT_ITEMS);
-    for (time, nick, text) in ctx.history_items {
+    for item in ctx.history_items {
+        mention_dir.record(
+            item.uid,
+            &item.uname,
+            MentionPriority::Active,
+            "弹幕",
+            None,
+        );
+        let id = next_feed_id;
+        next_feed_id += 1;
         feed.push_back(FeedItem {
-            time,
+            id,
+            time: item.time,
             kind: FeedItemKind::Danmaku {
-                uname: nick,
-                text,
+                uid: item.uid,
+                uname: item.uname,
+                text: item.text,
                 medal: None,
                 guard_level: 0,
                 is_admin: false,
-                is_self: false,
+                is_self: self_uid > 0 && item.uid == self_uid,
                 color_rgb: 0xFFFFFF,
+                dmid: None,
+                reply_mid: None,
+                reply_uname: None,
+                mentions_self: false,
             },
         });
     }
+    let init_id = next_feed_id;
+    next_feed_id += 1;
     feed.push_back(FeedItem {
+        id: init_id,
         time: now_hhmmss(),
         kind: FeedItemKind::System {
             is_error: false,
-            message: format!(
-                "正在连接直播间 #{} 弹幕服务器... (Enter 发送弹幕，Ctrl+T 开关进房提示，Esc 退出)",
-                ctx.room_id
-            ),
+            message: format!("正在连接直播间 #{} 弹幕服务器...", ctx.room_id),
         },
     });
 
@@ -451,9 +1162,17 @@ pub fn run_live_chat_tui(
 
     let mut input_chars: Vec<char> = Vec::new();
     let mut cursor_idx: usize = 0;
+    let mut input_history = InputHistory::default();
+    let mut mention_picker: Option<MentionPicker> = None;
+    let mut reply_target: Option<ReplyTarget> = None;
+    let mut selected_feed_id: Option<u64> = None;
+    let mut show_help = false;
+    let mut help_scroll: usize = 0;
     let mut scroll_offset: usize = 0; // 距底部的视觉行数偏移
     let mut unread_below: usize = 0;
-    let mut pending_self_echo: Option<(String, Instant)> = None;
+    let mut visible_feed_id_range: Option<(u64, u64)> = None;
+    let mut next_send_id: u64 = 1;
+    let mut self_echo_tracker = SelfEchoTracker::default();
     let mut dirty = true;
 
     loop {
@@ -471,12 +1190,11 @@ pub fn run_live_chat_tui(
                         ws_connected = true;
                         push_feed(
                             &mut feed,
-                            FeedItem {
-                                time: now_hhmmss(),
-                                kind: FeedItemKind::System {
-                                    is_error: false,
-                                    message: "实时弹幕流已连接".to_string(),
-                                },
+                            &mut next_feed_id,
+                            now_hhmmss(),
+                            FeedItemKind::System {
+                                is_error: false,
+                                message: "实时弹幕流已连接".to_string(),
                             },
                             scroll_offset > 0,
                             &mut unread_below,
@@ -486,12 +1204,11 @@ pub fn run_live_chat_tui(
                         ws_connected = false;
                         push_feed(
                             &mut feed,
-                            FeedItem {
-                                time: now_hhmmss(),
-                                kind: FeedItemKind::System {
-                                    is_error: true,
-                                    message: reason,
-                                },
+                            &mut next_feed_id,
+                            now_hhmmss(),
+                            FeedItemKind::System {
+                                is_error: true,
+                                message: reason,
                             },
                             scroll_offset > 0,
                             &mut unread_below,
@@ -499,6 +1216,7 @@ pub fn run_live_chat_tui(
                     }
                     LiveEvent::Danmaku {
                         time,
+                        uid,
                         uname,
                         text,
                         medal,
@@ -506,30 +1224,51 @@ pub fn run_live_chat_tui(
                         is_admin,
                         color_rgb,
                         is_self,
-                        ..
+                        dmid,
+                        reply_mid,
+                        reply_uname,
                     } => {
-                        // 若刚刚本地回显过自己发的同内容弹幕（3 秒内），跳过重复服务端回显
-                        if is_self
-                            && let Some((ref last_txt, sent_at)) = pending_self_echo
-                            && last_txt == &text
-                            && sent_at.elapsed() < Duration::from_secs(4)
-                        {
-                            pending_self_echo = None;
+                        if is_self {
+                            if uid > 0 && self_uid == 0 {
+                                self_uid = uid;
+                                mention_dir.set_self_uid(uid);
+                            }
+                            let clean_self = uname.trim();
+                            if !clean_self.is_empty() && clean_self != "观众" && clean_self != "我" {
+                                self_uname = Some(clean_self.to_string());
+                            }
+                        } else {
+                            mention_dir.record(
+                                uid,
+                                &uname,
+                                MentionPriority::Active,
+                                "弹幕",
+                                dmid.clone(),
+                            );
+                        }
+                        // 协调本地回显与 WS 广播竞态：若本地已回显则跳过重复，若 WS 先到则记录以抑制稍后本地回显
+                        if is_self && !self_echo_tracker.on_ws_self_danmaku(&text, Instant::now()) {
                             continue;
                         }
+                        let mentions_self =
+                            !is_self && self_uid > 0 && reply_mid == Some(self_uid);
                         push_feed(
                             &mut feed,
-                            FeedItem {
-                                time,
-                                kind: FeedItemKind::Danmaku {
-                                    uname,
-                                    text,
-                                    medal,
-                                    guard_level,
-                                    is_admin,
-                                    is_self,
-                                    color_rgb,
-                                },
+                            &mut next_feed_id,
+                            time,
+                            FeedItemKind::Danmaku {
+                                uid,
+                                uname,
+                                text,
+                                medal,
+                                guard_level,
+                                is_admin,
+                                is_self,
+                                color_rgb,
+                                dmid,
+                                reply_mid,
+                                reply_uname,
+                                mentions_self,
                             },
                             scroll_offset > 0,
                             &mut unread_below,
@@ -537,15 +1276,21 @@ pub fn run_live_chat_tui(
                     }
                     LiveEvent::SuperChat {
                         time,
+                        uid,
                         uname,
                         price,
                         text,
                     } => {
+                        mention_dir.record(uid, &uname, MentionPriority::Active, "SC", None);
                         push_feed(
                             &mut feed,
-                            FeedItem {
-                                time,
-                                kind: FeedItemKind::SuperChat { uname, price, text },
+                            &mut next_feed_id,
+                            time,
+                            FeedItemKind::SuperChat {
+                                uid,
+                                uname,
+                                price,
+                                text,
                             },
                             scroll_offset > 0,
                             &mut unread_below,
@@ -553,21 +1298,23 @@ pub fn run_live_chat_tui(
                     }
                     LiveEvent::Gift {
                         time,
+                        uid,
                         uname,
                         action,
                         gift_name,
                         num,
                     } => {
+                        mention_dir.record(uid, &uname, MentionPriority::Active, "礼物", None);
                         push_feed(
                             &mut feed,
-                            FeedItem {
-                                time,
-                                kind: FeedItemKind::Gift {
-                                    uname,
-                                    action,
-                                    gift_name,
-                                    num,
-                                },
+                            &mut next_feed_id,
+                            time,
+                            FeedItemKind::Gift {
+                                uid,
+                                uname,
+                                action,
+                                gift_name,
+                                num,
                             },
                             scroll_offset > 0,
                             &mut unread_below,
@@ -575,19 +1322,21 @@ pub fn run_live_chat_tui(
                     }
                     LiveEvent::GuardBuy {
                         time,
+                        uid,
                         uname,
                         guard_name,
                         num,
                     } => {
+                        mention_dir.record(uid, &uname, MentionPriority::Active, "上舰", None);
                         push_feed(
                             &mut feed,
-                            FeedItem {
-                                time,
-                                kind: FeedItemKind::GuardBuy {
-                                    uname,
-                                    guard_name,
-                                    num,
-                                },
+                            &mut next_feed_id,
+                            time,
+                            FeedItemKind::GuardBuy {
+                                uid,
+                                uname,
+                                guard_name,
+                                num,
                             },
                             scroll_offset > 0,
                             &mut unread_below,
@@ -595,17 +1344,28 @@ pub fn run_live_chat_tui(
                     }
                     LiveEvent::Interact {
                         time,
+                        uid,
                         uname,
                         kind,
                         medal,
                     } => {
+                        let (prio, tag) = match kind {
+                            InteractKind::Enter => (MentionPriority::Enter, "进房"),
+                            InteractKind::Follow => (MentionPriority::Active, "关注"),
+                            InteractKind::Share => (MentionPriority::Active, "分享"),
+                        };
+                        mention_dir.record(uid, &uname, prio, tag, None);
                         let count_unread =
                             scroll_offset > 0 && (show_enter || kind != InteractKind::Enter);
                         push_feed(
                             &mut feed,
-                            FeedItem {
-                                time,
-                                kind: FeedItemKind::Interact { uname, kind, medal },
+                            &mut next_feed_id,
+                            time,
+                            FeedItemKind::Interact {
+                                uid,
+                                uname,
+                                kind,
+                                medal,
                             },
                             count_unread,
                             &mut unread_below,
@@ -646,21 +1406,47 @@ pub fn run_live_chat_tui(
                         }
                     }
                 },
-                UiMsg::SendDone { text } => {
-                    pending_self_echo = Some((text.clone(), Instant::now()));
-                    push_feed(
-                        &mut feed,
-                        FeedItem {
-                            time: now_hhmmss(),
-                            kind: FeedItemKind::Danmaku {
-                                uname: "我".to_string(),
+                UiMsg::SendDone {
+                    send_id,
+                    text,
+                    reply_mid,
+                    reply_uname,
+                } => {
+                    if self_echo_tracker.on_http_done(send_id, Instant::now()) {
+                        push_feed(
+                            &mut feed,
+                            &mut next_feed_id,
+                            now_hhmmss(),
+                            FeedItemKind::Danmaku {
+                                uid: self_uid,
+                                uname: self_uname.clone().unwrap_or_default(),
                                 text,
                                 medal: None,
                                 guard_level: 0,
                                 is_admin: false,
                                 is_self: true,
                                 color_rgb: 0xFFFFFF,
+                                dmid: None,
+                                reply_mid,
+                                reply_uname,
+                                mentions_self: false,
                             },
+                            false,
+                            &mut unread_below,
+                        );
+                    }
+                    scroll_offset = 0;
+                    unread_below = 0;
+                }
+                UiMsg::SendErr { send_id, err } => {
+                    self_echo_tracker.on_http_err(send_id);
+                    push_feed(
+                        &mut feed,
+                        &mut next_feed_id,
+                        now_hhmmss(),
+                        FeedItemKind::System {
+                            is_error: true,
+                            message: format!("弹幕发送失败: {err}"),
                         },
                         false,
                         &mut unread_below,
@@ -668,25 +1454,22 @@ pub fn run_live_chat_tui(
                     scroll_offset = 0;
                     unread_below = 0;
                 }
-                UiMsg::SendErr { err } => {
-                    push_feed(
-                        &mut feed,
-                        FeedItem {
-                            time: now_hhmmss(),
-                            kind: FeedItemKind::System {
-                                is_error: true,
-                                message: format!("弹幕发送失败: {err}"),
-                            },
-                        },
-                        false,
-                        &mut unread_below,
-                    );
-                }
             }
+        }
+
+        // 若选中的消息已被淘汰或被隐藏（如关闭进房提示），自动清除选中状态
+        if let Some(sel_id) = selected_feed_id
+            && !feed
+                .iter()
+                .any(|item| item.id == sel_id && item.is_visible(show_enter))
+        {
+            selected_feed_id = None;
         }
 
         // 2. 按需重绘整个界面
         if dirty {
+            let (picker_query_str, picker_candidates) =
+                sync_mention_picker(&mut mention_picker, &input_chars, cursor_idx, &mention_dir);
             let state = RenderState {
                 room_id: ctx.room_id,
                 room_title: &room_title,
@@ -703,8 +1486,16 @@ pub fn run_live_chat_tui(
                 feed: &feed,
                 input_chars: &input_chars,
                 cursor_idx,
+                reply_target: reply_target.as_ref(),
+                selected_feed_id,
+                show_help,
+                help_scroll: &mut help_scroll,
+                mention_picker: mention_picker.as_ref(),
+                mention_query: &picker_query_str,
+                mention_candidates: &picker_candidates,
                 scroll_offset: &mut scroll_offset,
-                unread_below,
+                unread_below: &mut unread_below,
+                visible_feed_id_range: &mut visible_feed_id_range,
             };
             render_tui_frame(state)?;
             dirty = false;
@@ -719,257 +1510,617 @@ pub fn run_live_chat_tui(
                 Event::Key(KeyEvent {
                     code,
                     modifiers,
-                    kind: KeyEventKind::Press,
+                    kind: KeyEventKind::Press | KeyEventKind::Repeat,
                     ..
                 }) => {
                     dirty = true;
+                    if show_help {
+                        match (code, modifiers) {
+                            (c, m) if is_ctrl_char(c, m, 'c') => break,
+                            (KeyCode::Esc | KeyCode::Enter, _) => {
+                                show_help = false;
+                                help_scroll = 0;
+                            }
+                            (KeyCode::Char(' ' | 'q' | 'Q'), m)
+                                if !m.contains(KeyModifiers::CONTROL)
+                                    && !m.contains(KeyModifiers::ALT) =>
+                            {
+                                show_help = false;
+                                help_scroll = 0;
+                            }
+                            (c, m) if is_ctrl_char(c, m, 'g') || is_help_shortcut(c, m) => {
+                                show_help = false;
+                                help_scroll = 0;
+                            }
+                            (c, m) if c == KeyCode::Up || is_ctrl_char(c, m, 'p') => {
+                                help_scroll = help_scroll.saturating_sub(1);
+                            }
+                            (c, m) if c == KeyCode::Down || is_ctrl_char(c, m, 'n') => {
+                                help_scroll = help_scroll.saturating_add(1);
+                            }
+                            (c, m) if c == KeyCode::PageUp || is_alt_char(c, m, 'v') => {
+                                help_scroll = help_scroll.saturating_sub(6);
+                            }
+                            (c, m) if c == KeyCode::PageDown || is_ctrl_char(c, m, 'v') => {
+                                help_scroll = help_scroll.saturating_add(6);
+                            }
+                            (c, m) if c == KeyCode::Home || is_alt_less(c, m) => {
+                                help_scroll = 0;
+                            }
+                            (c, m) if c == KeyCode::End || is_alt_greater(c, m) => {
+                                help_scroll = usize::MAX;
+                            }
+                            _ => {}
+                        }
+                        continue;
+                    }
                     match (code, modifiers) {
                         (KeyCode::Esc, _) => {
-                            if !input_chars.is_empty() {
+                            if mention_picker.is_some() {
+                                mention_picker = None;
+                            } else if selected_feed_id.is_some() {
+                                selected_feed_id = None;
+                            } else if !input_chars.is_empty() {
                                 input_chars.clear();
                                 cursor_idx = 0;
+                                input_history.reset_nav();
+                            } else if reply_target.is_some() {
+                                reply_target = None;
                             } else {
                                 break;
                             }
                         }
-                        (KeyCode::Char('c'), m) if m.contains(KeyModifiers::CONTROL) => break,
-                        (KeyCode::Char('d'), m)
-                            if m.contains(KeyModifiers::CONTROL) && input_chars.is_empty() =>
-                        {
-                            break;
+                        // Emacs 取消当前操作（不退出聊天室）
+                        (c, m) if is_ctrl_char(c, m, 'g') => {
+                            if mention_picker.is_some() {
+                                mention_picker = None;
+                            } else if selected_feed_id.is_some() {
+                                selected_feed_id = None;
+                            } else if reply_target.is_some() {
+                                reply_target = None;
+                            } else if !input_chars.is_empty() {
+                                input_chars.clear();
+                                cursor_idx = 0;
+                                input_history.reset_nav();
+                            }
                         }
-                        (KeyCode::Char('t'), m) if m.contains(KeyModifiers::CONTROL) => {
+                        (c, m) if is_ctrl_char(c, m, 'c') => break,
+                        // Emacs Ctrl+D：有字时删除光标处字符，空输入时退出
+                        (c, m) if is_ctrl_char(c, m, 'd') => {
+                            if input_chars.is_empty() {
+                                break;
+                            }
+                            if cursor_idx < input_chars.len() {
+                                input_chars.remove(cursor_idx);
+                                input_history.reset_nav();
+                                sync_mention_picker(
+                                    &mut mention_picker,
+                                    &input_chars,
+                                    cursor_idx,
+                                    &mention_dir,
+                                );
+                            }
+                        }
+                        (c, m) if is_ctrl_char(c, m, 't') => {
                             show_enter = !show_enter;
                         }
-                        (KeyCode::Char('l'), m) if m.contains(KeyModifiers::CONTROL) => {
+                        (c, m) if is_ctrl_char(c, m, 'l') => {
                             feed.clear();
+                            selected_feed_id = None;
+                            visible_feed_id_range = None;
                             scroll_offset = 0;
                             unread_below = 0;
                         }
-                        (KeyCode::Char('e'), m) if m.contains(KeyModifiers::CONTROL) => {
+                        (c, m) if is_help_shortcut(c, m) => {
+                            show_help = true;
+                            help_scroll = 0;
+                        }
+                        // Ctrl+P / Ctrl+N：在聊天评论流中向上 / 向下移动光标（@浮层打开时选候选）
+                        (c, m) if is_ctrl_char(c, m, 'p') => {
+                            if mention_picker.is_some() {
+                                let (_, cands) = sync_mention_picker(
+                                    &mut mention_picker,
+                                    &input_chars,
+                                    cursor_idx,
+                                    &mention_dir,
+                                );
+                                if let Some(p) = mention_picker.as_mut()
+                                    && !cands.is_empty()
+                                {
+                                    p.selected = p.selected.saturating_sub(1);
+                                }
+                            } else {
+                                let vis_range = if scroll_offset > 0 {
+                                    visible_feed_id_range
+                                } else {
+                                    None
+                                };
+                                step_feed_selection(
+                                    &feed,
+                                    &mut selected_feed_id,
+                                    true,
+                                    show_enter,
+                                    self_uid,
+                                    vis_range,
+                                );
+                            }
+                        }
+                        (c, m) if is_ctrl_char(c, m, 'n') => {
+                            if mention_picker.is_some() {
+                                let (_, cands) = sync_mention_picker(
+                                    &mut mention_picker,
+                                    &input_chars,
+                                    cursor_idx,
+                                    &mention_dir,
+                                );
+                                if let Some(p) = mention_picker.as_mut()
+                                    && !cands.is_empty()
+                                {
+                                    p.selected = (p.selected + 1).min(cands.len() - 1);
+                                }
+                            } else {
+                                let vis_range = if scroll_offset > 0 {
+                                    visible_feed_id_range
+                                } else {
+                                    None
+                                };
+                                step_feed_selection(
+                                    &feed,
+                                    &mut selected_feed_id,
+                                    false,
+                                    show_enter,
+                                    self_uid,
+                                    vis_range,
+                                );
+                                if selected_feed_id.is_none() {
+                                    scroll_offset = 0;
+                                    unread_below = 0;
+                                }
+                            }
+                        }
+                        // 选中消息后按 r（或 Ctrl+R）回复当前光标位置的评论
+                        (KeyCode::Char('r' | 'R'), m)
+                            if selected_feed_id.is_some()
+                                && !m.contains(KeyModifiers::ALT) =>
+                        {
+                            if let Some(sel_id) = selected_feed_id.take() {
+                                if !can_send {
+                                    push_feed(
+                                        &mut feed,
+                                        &mut next_feed_id,
+                                        now_hhmmss(),
+                                        FeedItemKind::System {
+                                            is_error: true,
+                                            message: "当前未登录，无法回复弹幕；请退出后执行 `bit auth login`"
+                                                .to_string(),
+                                        },
+                                        false,
+                                        &mut unread_below,
+                                    );
+                                    scroll_offset = 0;
+                                    unread_below = 0;
+                                } else if let Some(target) = feed
+                                    .iter()
+                                    .find(|item| item.id == sel_id)
+                                    .and_then(|item| item.reply_info(self_uid))
+                                {
+                                    apply_reply_target(
+                                        target,
+                                        &mut reply_target,
+                                        &mut input_chars,
+                                        &mut cursor_idx,
+                                    );
+                                    mention_picker = None;
+                                    input_history.reset_nav();
+                                }
+                            }
+                        }
+                        (c, m) if is_ctrl_char(c, m, 'e') => {
                             cursor_idx = input_chars.len();
                             if scroll_offset > 0 && input_chars.is_empty() {
+                                selected_feed_id = None;
                                 scroll_offset = 0;
                                 unread_below = 0;
                             }
+                            sync_mention_picker(
+                                &mut mention_picker,
+                                &input_chars,
+                                cursor_idx,
+                                &mention_dir,
+                            );
                         }
-                        (KeyCode::Up, _) => {
+                        (KeyCode::Up, m) if m.contains(KeyModifiers::SHIFT) => {
+                            selected_feed_id = None;
                             scroll_offset = scroll_offset.saturating_add(1);
                         }
-                        (KeyCode::Down, _) => {
+                        (KeyCode::Down, m) if m.contains(KeyModifiers::SHIFT) => {
+                            selected_feed_id = None;
                             scroll_offset = scroll_offset.saturating_sub(1);
                             if scroll_offset == 0 {
                                 unread_below = 0;
                             }
                         }
-                        (KeyCode::PageUp, _) => {
-                            scroll_offset = scroll_offset.saturating_add(10);
-                        }
-                        (KeyCode::PageDown, _) => {
-                            scroll_offset = scroll_offset.saturating_sub(10);
-                            if scroll_offset == 0 {
-                                unread_below = 0;
+                        (KeyCode::Up, _) => {
+                            if mention_picker.is_some() {
+                                let (_, cands) = sync_mention_picker(
+                                    &mut mention_picker,
+                                    &input_chars,
+                                    cursor_idx,
+                                    &mention_dir,
+                                );
+                                if let Some(p) = mention_picker.as_mut()
+                                    && !cands.is_empty()
+                                {
+                                    p.selected = p.selected.saturating_sub(1);
+                                }
+                            } else {
+                                selected_feed_id = None;
+                                input_history.prev(&mut input_chars, &mut cursor_idx);
                             }
                         }
-                        (KeyCode::End, m) if m.contains(KeyModifiers::CONTROL) => {
+                        (KeyCode::Down, _) => {
+                            if mention_picker.is_some() {
+                                let (_, cands) = sync_mention_picker(
+                                    &mut mention_picker,
+                                    &input_chars,
+                                    cursor_idx,
+                                    &mention_dir,
+                                );
+                                if let Some(p) = mention_picker.as_mut()
+                                    && !cands.is_empty()
+                                {
+                                    p.selected = (p.selected + 1).min(cands.len() - 1);
+                                }
+                            } else {
+                                selected_feed_id = None;
+                                input_history.next(&mut input_chars, &mut cursor_idx);
+                            }
+                        }
+                        // 翻页：PgUp/PgDn + Emacs Alt+V（上翻页）/ Ctrl+V（下翻页），@浮层打开时翻候选页
+                        (c, m) if c == KeyCode::PageUp || is_alt_char(c, m, 'v') => {
+                            if mention_picker.is_some() {
+                                let (_, cands) = sync_mention_picker(
+                                    &mut mention_picker,
+                                    &input_chars,
+                                    cursor_idx,
+                                    &mention_dir,
+                                );
+                                if let Some(p) = mention_picker.as_mut()
+                                    && !cands.is_empty()
+                                {
+                                    p.selected = p.selected.saturating_sub(MAX_PICKER_ROWS);
+                                }
+                            } else {
+                                selected_feed_id = None;
+                                scroll_offset = scroll_offset.saturating_add(10);
+                            }
+                        }
+                        (c, m) if c == KeyCode::PageDown || is_ctrl_char(c, m, 'v') => {
+                            if mention_picker.is_some() {
+                                let (_, cands) = sync_mention_picker(
+                                    &mut mention_picker,
+                                    &input_chars,
+                                    cursor_idx,
+                                    &mention_dir,
+                                );
+                                if let Some(p) = mention_picker.as_mut()
+                                    && !cands.is_empty()
+                                {
+                                    p.selected =
+                                        (p.selected + MAX_PICKER_ROWS).min(cands.len() - 1);
+                                }
+                            } else {
+                                selected_feed_id = None;
+                                scroll_offset = scroll_offset.saturating_sub(10);
+                                if scroll_offset == 0 {
+                                    unread_below = 0;
+                                }
+                            }
+                        }
+                        // Emacs Alt+< / Alt+>：跳到弹幕顶部 / 回到底部（兼容 Kitty 协议的 Alt+Shift+,/.）
+                        (c, m) if is_alt_less(c, m) => {
+                            selected_feed_id = None;
+                            scroll_offset = usize::MAX;
+                        }
+                        (c, m) if is_alt_greater(c, m) => {
+                            selected_feed_id = None;
                             scroll_offset = 0;
                             unread_below = 0;
                         }
-                        (KeyCode::Left, _) => {
-                            cursor_idx = cursor_idx.saturating_sub(1);
+                        (KeyCode::Tab, _) => {
+                            if mention_picker.is_some() {
+                                let (_, cands) = sync_mention_picker(
+                                    &mut mention_picker,
+                                    &input_chars,
+                                    cursor_idx,
+                                    &mention_dir,
+                                );
+                                if let Some(sel) = mention_picker
+                                    .as_ref()
+                                    .and_then(|p| cands.get(p.selected))
+                                {
+                                    accept_mention_candidate(
+                                        sel,
+                                        &mut mention_picker,
+                                        &mut reply_target,
+                                        &mut input_chars,
+                                        &mut cursor_idx,
+                                    );
+                                    input_history.reset_nav();
+                                }
+                            }
                         }
-                        (KeyCode::Right, _) => {
+                        (KeyCode::End, m)
+                            if m.contains(KeyModifiers::CONTROL)
+                                && !m.contains(KeyModifiers::ALT) =>
+                        {
+                            selected_feed_id = None;
+                            scroll_offset = 0;
+                            unread_below = 0;
+                        }
+                        // 光标移动：←/→ + Emacs Ctrl+B/F（按字）+ Alt+B/F（按词）
+                        (c, m) if c == KeyCode::Left || is_ctrl_char(c, m, 'b') => {
+                            cursor_idx = cursor_idx.saturating_sub(1);
+                            sync_mention_picker(
+                                &mut mention_picker,
+                                &input_chars,
+                                cursor_idx,
+                                &mention_dir,
+                            );
+                        }
+                        (c, m) if c == KeyCode::Right || is_ctrl_char(c, m, 'f') => {
                             if cursor_idx < input_chars.len() {
                                 cursor_idx += 1;
                             }
+                            sync_mention_picker(
+                                &mut mention_picker,
+                                &input_chars,
+                                cursor_idx,
+                                &mention_dir,
+                            );
                         }
-                        (KeyCode::Home, _) => {
-                            cursor_idx = 0;
+                        (c, m) if is_alt_char(c, m, 'b') => {
+                            cursor_idx = backward_word_idx(&input_chars, cursor_idx);
+                            sync_mention_picker(
+                                &mut mention_picker,
+                                &input_chars,
+                                cursor_idx,
+                                &mention_dir,
+                            );
                         }
-                        (KeyCode::Char('a'), m) if m.contains(KeyModifiers::CONTROL) => {
+                        (c, m) if is_alt_char(c, m, 'f') => {
+                            cursor_idx = forward_word_idx(&input_chars, cursor_idx);
+                            sync_mention_picker(
+                                &mut mention_picker,
+                                &input_chars,
+                                cursor_idx,
+                                &mention_dir,
+                            );
+                        }
+                        (c, m) if c == KeyCode::Home || is_ctrl_char(c, m, 'a') => {
                             cursor_idx = 0;
+                            sync_mention_picker(
+                                &mut mention_picker,
+                                &input_chars,
+                                cursor_idx,
+                                &mention_dir,
+                            );
                         }
                         (KeyCode::End, _) => {
                             cursor_idx = input_chars.len();
                             if scroll_offset > 0 && input_chars.is_empty() {
+                                selected_feed_id = None;
                                 scroll_offset = 0;
                                 unread_below = 0;
                             }
+                            sync_mention_picker(
+                                &mut mention_picker,
+                                &input_chars,
+                                cursor_idx,
+                                &mention_dir,
+                            );
                         }
-                        (KeyCode::Char('u'), m) if m.contains(KeyModifiers::CONTROL) => {
+                        (c, m) if is_ctrl_char(c, m, 'u') => {
                             input_chars.drain(..cursor_idx);
                             cursor_idx = 0;
+                            mention_picker = None;
+                            input_history.reset_nav();
                         }
-                        (KeyCode::Char('k'), m) if m.contains(KeyModifiers::CONTROL) => {
+                        // Emacs Ctrl+K：删至行尾
+                        (c, m) if is_ctrl_char(c, m, 'k') => {
                             input_chars.truncate(cursor_idx);
+                            input_history.reset_nav();
+                            sync_mention_picker(
+                                &mut mention_picker,
+                                &input_chars,
+                                cursor_idx,
+                                &mention_dir,
+                            );
                         }
-                        (KeyCode::Char('w'), m) if m.contains(KeyModifiers::CONTROL) => {
-                            while cursor_idx > 0 && input_chars[cursor_idx - 1].is_whitespace() {
-                                cursor_idx -= 1;
-                                input_chars.remove(cursor_idx);
+                        // Emacs Alt+D：向后删词
+                        (c, m) if is_alt_char(c, m, 'd') => {
+                            if kill_word_forward(&mut input_chars, cursor_idx) {
+                                input_history.reset_nav();
+                                sync_mention_picker(
+                                    &mut mention_picker,
+                                    &input_chars,
+                                    cursor_idx,
+                                    &mention_dir,
+                                );
                             }
-                            while cursor_idx > 0 && !input_chars[cursor_idx - 1].is_whitespace() {
-                                cursor_idx -= 1;
-                                input_chars.remove(cursor_idx);
+                        }
+                        (c, m) if is_ctrl_char(c, m, 'w') => {
+                            let new_idx = backward_word_idx(&input_chars, cursor_idx);
+                            if new_idx < cursor_idx {
+                                input_chars.drain(new_idx..cursor_idx);
+                                cursor_idx = new_idx;
+                                input_history.reset_nav();
+                                sync_mention_picker(
+                                    &mut mention_picker,
+                                    &input_chars,
+                                    cursor_idx,
+                                    &mention_dir,
+                                );
                             }
                         }
                         (KeyCode::Backspace, _) => {
+                            selected_feed_id = None;
                             if cursor_idx > 0 {
                                 cursor_idx -= 1;
                                 input_chars.remove(cursor_idx);
+                                input_history.reset_nav();
+                                if let Some(p) = mention_picker.as_mut() {
+                                    p.selected = 0;
+                                }
+                                sync_mention_picker(
+                                    &mut mention_picker,
+                                    &input_chars,
+                                    cursor_idx,
+                                    &mention_dir,
+                                );
+                            } else if input_chars.is_empty() && reply_target.is_some() {
+                                reply_target = None;
                             }
                         }
                         (KeyCode::Delete, _) => {
                             if cursor_idx < input_chars.len() {
                                 input_chars.remove(cursor_idx);
+                                input_history.reset_nav();
+                                sync_mention_picker(
+                                    &mut mention_picker,
+                                    &input_chars,
+                                    cursor_idx,
+                                    &mention_dir,
+                                );
                             }
                         }
                         (KeyCode::Enter, _) => {
+                            if handle_mention_picker_enter(
+                                &mut mention_picker,
+                                &mut reply_target,
+                                &mut input_chars,
+                                &mut cursor_idx,
+                                &mention_dir,
+                                &mut input_history,
+                            ) {
+                                continue;
+                            }
+
+                            selected_feed_id = None;
                             let raw: String = input_chars.iter().collect();
-                            let trimmed = raw.trim().to_string();
+                            let msg_to_send = raw.trim().to_string();
                             input_chars.clear();
                             cursor_idx = 0;
 
-                            let msg_to_send = match parse_chat_submission(&trimmed) {
-                                ChatSubmission::Empty => {
-                                    scroll_offset = 0;
-                                    unread_below = 0;
-                                    continue;
-                                }
-                                ChatSubmission::Quit => break,
-                                ChatSubmission::Clear => {
-                                    feed.clear();
-                                    scroll_offset = 0;
-                                    unread_below = 0;
-                                    continue;
-                                }
-                                ChatSubmission::ToggleEnter => {
-                                    show_enter = !show_enter;
-                                    push_feed(
-                                        &mut feed,
-                                        FeedItem {
-                                            time: now_hhmmss(),
-                                            kind: FeedItemKind::System {
-                                                is_error: false,
-                                                message: format!(
-                                                    "进房欢迎提示已{}",
-                                                    if show_enter { "开启" } else { "隐藏" }
-                                                ),
-                                            },
-                                        },
-                                        false,
-                                        &mut unread_below,
-                                    );
-                                    continue;
-                                }
-                                ChatSubmission::Help => {
-                                    push_feed(
-                                        &mut feed,
-                                        FeedItem {
-                                            time: now_hhmmss(),
-                                            kind: FeedItemKind::System {
-                                                is_error: false,
-                                                message: "指令: /help 帮助 · /enter 进房提示开关 · /clear 清屏 · /quit 退出 · // 开头可发送斜杠弹幕 | 快捷键: Ctrl+T 进房提示 · Ctrl+L 清屏 · Ctrl+A/E/U/K/W 行编辑 · Esc 清空输入/退出".to_string(),
-                                            },
-                                        },
-                                        false,
-                                        &mut unread_below,
-                                    );
-                                    scroll_offset = 0;
-                                    unread_below = 0;
-                                    continue;
-                                }
-                                ChatSubmission::UnknownCommand(cmd) => {
-                                    push_feed(
-                                        &mut feed,
-                                        FeedItem {
-                                            time: now_hhmmss(),
-                                            kind: FeedItemKind::System {
-                                                is_error: true,
-                                                message: format!(
-                                                    "未知本地指令 `{cmd}`（已拦截，未作为弹幕发送）；输入 /help 查看可用指令，若需发送 `/` 开头弹幕请输入 `//`"
-                                                ),
-                                            },
-                                        },
-                                        false,
-                                        &mut unread_below,
-                                    );
-                                    scroll_offset = 0;
-                                    unread_below = 0;
-                                    continue;
-                                }
-                                ChatSubmission::SendDanmaku(msg) => msg,
-                            };
+                            if msg_to_send.is_empty() {
+                                input_history.reset_nav();
+                                scroll_offset = 0;
+                                unread_below = 0;
+                                continue;
+                            }
 
                             let char_cnt = msg_to_send.chars().count();
                             if char_cnt > DANMAKU_CHAR_LIMIT {
                                 push_feed(
                                     &mut feed,
-                                    FeedItem {
-                                        time: now_hhmmss(),
-                                        kind: FeedItemKind::System {
-                                            is_error: true,
-                                            message: format!(
-                                                "弹幕字数超限 ({char_cnt}/{DANMAKU_CHAR_LIMIT} 字)，请精简后再发"
-                                            ),
-                                        },
+                                    &mut next_feed_id,
+                                    now_hhmmss(),
+                                    FeedItemKind::System {
+                                        is_error: true,
+                                        message: format!(
+                                            "弹幕字数超限 ({char_cnt}/{DANMAKU_CHAR_LIMIT} 字)，请精简后再发"
+                                        ),
                                     },
                                     false,
                                     &mut unread_below,
                                 );
+                                scroll_offset = 0;
+                                unread_below = 0;
                                 // 保留原输入供用户删减
                                 input_chars = msg_to_send.chars().collect();
                                 cursor_idx = input_chars.len();
+                                input_history.reset_nav();
                                 continue;
                             }
 
                             let Some(ref ck) = cookies else {
+                                input_history.reset_nav();
                                 push_feed(
                                     &mut feed,
-                                    FeedItem {
-                                        time: now_hhmmss(),
-                                        kind: FeedItemKind::System {
-                                            is_error: true,
-                                            message: "当前未登录，无法发送弹幕；请退出后执行 `bit auth login`"
-                                                .to_string(),
-                                        },
+                                    &mut next_feed_id,
+                                    now_hhmmss(),
+                                    FeedItemKind::System {
+                                        is_error: true,
+                                        message: "当前未登录，无法发送弹幕；请退出后执行 `bit auth login`"
+                                            .to_string(),
                                     },
                                     false,
                                     &mut unread_below,
                                 );
+                                scroll_offset = 0;
+                                unread_below = 0;
                                 continue;
                             };
                             if ck.sessdata.is_empty() || ck.bili_jct.is_empty() {
+                                input_history.reset_nav();
                                 push_feed(
                                     &mut feed,
-                                    FeedItem {
-                                        time: now_hhmmss(),
-                                        kind: FeedItemKind::System {
-                                            is_error: true,
-                                            message: "当前凭证缺少 CSRF (bili_jct)，请执行 `bit auth login` 重新登录"
-                                                .to_string(),
-                                        },
+                                    &mut next_feed_id,
+                                    now_hhmmss(),
+                                    FeedItemKind::System {
+                                        is_error: true,
+                                        message: "当前凭证缺少 CSRF (bili_jct)，请执行 `bit auth login` 重新登录"
+                                            .to_string(),
                                     },
                                     false,
                                     &mut unread_below,
                                 );
+                                scroll_offset = 0;
+                                unread_below = 0;
                                 continue;
                             }
+
+                            input_history.push(&msg_to_send);
+
+                            let send_id = next_send_id;
+                            next_send_id = next_send_id.saturating_add(1);
+                            self_echo_tracker.on_send_start(
+                                send_id,
+                                msg_to_send.clone(),
+                                Instant::now(),
+                            );
+
+                            let active_reply = reply_target.take();
+                            let api_reply = active_reply.as_ref().map(|r| LiveDanmakuReply {
+                                reply_mid: r.uid,
+                                reply_dmid: r.dmid.clone(),
+                            });
+                            let reply_mid_echo = active_reply.as_ref().map(|r| r.uid);
+                            let reply_uname_echo = active_reply.map(|r| r.uname);
 
                             let ck_clone = ck.clone();
                             let tx_done = ui_tx.clone();
                             let target_room = ctx.room_id;
                             std::thread::spawn(move || {
-                                match crate::api::live::send_live_danmaku(
+                                match crate::api::live::send_live_danmaku_with_reply(
                                     &ck_clone,
                                     target_room,
                                     &msg_to_send,
+                                    api_reply.as_ref(),
                                 ) {
                                     Ok(_) => {
-                                        let _ = tx_done.send(UiMsg::SendDone { text: msg_to_send });
+                                        let _ = tx_done.send(UiMsg::SendDone {
+                                            send_id,
+                                            text: msg_to_send,
+                                            reply_mid: reply_mid_echo,
+                                            reply_uname: reply_uname_echo,
+                                        });
                                     }
                                     Err(e) => {
-                                        let _ = tx_done.send(UiMsg::SendErr { err: e.to_string() });
+                                        let _ = tx_done.send(UiMsg::SendErr {
+                                            send_id,
+                                            err: e.to_string(),
+                                        });
                                     }
                                 }
                             });
@@ -978,8 +2129,29 @@ pub fn run_live_chat_tui(
                             if !m.contains(KeyModifiers::CONTROL)
                                 && !m.contains(KeyModifiers::ALT) =>
                         {
+                            selected_feed_id = None;
+                            let inserted_idx = cursor_idx;
                             input_chars.insert(cursor_idx, c);
                             cursor_idx += 1;
+                            input_history.reset_nav();
+                            if c == '@'
+                                && can_send
+                                && mention_picker.is_none()
+                                && should_open_mention_picker(&input_chars, inserted_idx)
+                            {
+                                mention_picker = Some(MentionPicker {
+                                    at_idx: inserted_idx,
+                                    selected: 0,
+                                });
+                            } else if let Some(p) = mention_picker.as_mut() {
+                                p.selected = 0;
+                                sync_mention_picker(
+                                    &mut mention_picker,
+                                    &input_chars,
+                                    cursor_idx,
+                                    &mention_dir,
+                                );
+                            }
                         }
                         _ => {}
                     }
@@ -995,16 +2167,195 @@ pub fn run_live_chat_tui(
 
 fn push_feed(
     feed: &mut VecDeque<FeedItem>,
-    item: FeedItem,
+    next_id: &mut u64,
+    time: String,
+    kind: FeedItemKind,
     is_scrolled: bool,
     unread_below: &mut usize,
 ) {
     if feed.len() >= MAX_CHAT_ITEMS {
         feed.pop_front();
     }
-    feed.push_back(item);
+    let id = *next_id;
+    *next_id = next_id.saturating_add(1);
+    feed.push_back(FeedItem { id, time, kind });
     if is_scrolled {
         *unread_below = unread_below.saturating_add(1);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ViewportLayout {
+    start_idx: usize,
+    end_idx: usize,
+    visible_slots: usize,
+    show_banner: bool,
+}
+
+/// 计算弹幕滚动视口的最终窗口、横幅保留行与未读计数状态（保证同参数二次调用幂等、无 `上移 0 行` 幽灵横幅与超长消息振荡）
+fn compute_viewport_layout(
+    total_lines: usize,
+    viewport_height: usize,
+    selected_range: Option<(usize, usize)>,
+    scroll_offset: &mut usize,
+    unread_below: &mut usize,
+) -> ViewportLayout {
+    let viewport_height = viewport_height.max(1);
+    if total_lines <= viewport_height {
+        *scroll_offset = 0;
+        *unread_below = 0;
+        return ViewportLayout {
+            start_idx: 0,
+            end_idx: total_lines,
+            visible_slots: viewport_height,
+            show_banner: false,
+        };
+    }
+
+    let can_banner = viewport_height >= 2;
+    let banner_slots = if can_banner {
+        viewport_height - 1
+    } else {
+        viewport_height
+    };
+    let max_scroll_banner = total_lines.saturating_sub(banner_slots);
+
+    match selected_range {
+        None => {
+            if *scroll_offset == 0 {
+                *unread_below = 0;
+                ViewportLayout {
+                    start_idx: total_lines - viewport_height,
+                    end_idx: total_lines,
+                    visible_slots: viewport_height,
+                    show_banner: false,
+                }
+            } else {
+                *scroll_offset = (*scroll_offset).min(max_scroll_banner);
+                let end_idx = total_lines.saturating_sub(*scroll_offset);
+                let start_idx = end_idx.saturating_sub(banner_slots);
+                ViewportLayout {
+                    start_idx,
+                    end_idx,
+                    visible_slots: banner_slots,
+                    show_banner: can_banner,
+                }
+            }
+        }
+        Some((sel_start, sel_end)) => {
+            let sel_start = sel_start.min(total_lines);
+            let sel_end = sel_end.min(total_lines).max(sel_start);
+            let bottom_start = total_lines - viewport_height;
+
+            if *scroll_offset == 0 {
+                if sel_start >= bottom_start {
+                    *unread_below = 0;
+                    return ViewportLayout {
+                        start_idx: bottom_start,
+                        end_idx: total_lines,
+                        visible_slots: viewport_height,
+                        show_banner: false,
+                    };
+                }
+                let new_end = (sel_start + banner_slots).min(total_lines);
+                *scroll_offset = total_lines.saturating_sub(new_end).min(max_scroll_banner);
+            } else {
+                *scroll_offset = (*scroll_offset).min(max_scroll_banner);
+                let cur_end = total_lines.saturating_sub(*scroll_offset);
+                let cur_start = cur_end.saturating_sub(banner_slots);
+                if sel_start >= bottom_start && sel_end > cur_end {
+                    // 选中项完整落入无横幅底部视口内时直接归零，避免满屏高的最新评论被横幅截断末行
+                    *scroll_offset = 0;
+                } else if sel_end.saturating_sub(sel_start) > banner_slots || sel_start < cur_start
+                {
+                    let new_end = (sel_start + banner_slots).min(total_lines);
+                    *scroll_offset = total_lines.saturating_sub(new_end).min(max_scroll_banner);
+                } else if sel_end > cur_end {
+                    *scroll_offset = total_lines.saturating_sub(sel_end).min(max_scroll_banner);
+                }
+            }
+
+            if *scroll_offset == 0 {
+                *unread_below = 0;
+                ViewportLayout {
+                    start_idx: total_lines - viewport_height,
+                    end_idx: total_lines,
+                    visible_slots: viewport_height,
+                    show_banner: false,
+                }
+            } else {
+                let end_idx = total_lines.saturating_sub(*scroll_offset);
+                let start_idx = end_idx.saturating_sub(banner_slots);
+                ViewportLayout {
+                    start_idx,
+                    end_idx,
+                    visible_slots: banner_slots,
+                    show_banner: can_banner,
+                }
+            }
+        }
+    }
+}
+
+fn format_mention_picker_row(
+    cand: &MentionCandidate,
+    is_sel: bool,
+    row_inner: usize,
+    use_color: bool,
+) -> String {
+    let marker = if is_sel { "▸ " } else { "  " };
+    let tag_txt = format!("[{}]", cand.tag);
+    let fixed_w = display_width(marker) + display_width(&tag_txt) + 1;
+    let uid_suffix = if cand.uid > 0 && row_inner >= 36 {
+        let candidate_uid = format!("  UID:{}", cand.uid);
+        if display_width(&candidate_uid) + fixed_w + 6 <= row_inner {
+            candidate_uid
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
+    let left_budget = row_inner.saturating_sub(display_width(&uid_suffix));
+    let name_budget = left_budget.saturating_sub(fixed_w);
+    let name_trunc = truncate_to_width(&format!("@{}", cand.uname), name_budget);
+    let used_w = display_width(marker)
+        + display_width(&name_trunc)
+        + 1
+        + display_width(&tag_txt)
+        + display_width(&uid_suffix);
+    let pad = " ".repeat(row_inner.saturating_sub(used_w));
+
+    if use_color {
+        let marker_styled = if is_sel {
+            marker.with(BILI_PINK).bold().to_string()
+        } else {
+            marker.to_string()
+        };
+        let name_styled = if is_sel {
+            name_trunc.as_str().with(BILI_PINK).bold().to_string()
+        } else {
+            name_trunc.as_str().bold().to_string()
+        };
+        let tag_styled = if cand.is_anchor {
+            tag_txt.as_str().with(BILI_PINK).to_string()
+        } else if cand.priority == MentionPriority::Active {
+            tag_txt.as_str().with(BILI_CYAN).to_string()
+        } else {
+            tag_txt.as_str().dark_grey().to_string()
+        };
+        format!(
+            "{} {}{} {}{}{} {}",
+            "│".dark_grey(),
+            marker_styled,
+            name_styled,
+            tag_styled,
+            pad,
+            uid_suffix.as_str().dark_grey(),
+            "│".dark_grey()
+        )
+    } else {
+        format!("│ {marker}{name_trunc} {tag_txt}{pad}{uid_suffix} │")
     }
 }
 
@@ -1024,8 +2375,16 @@ struct RenderState<'a> {
     feed: &'a VecDeque<FeedItem>,
     input_chars: &'a [char],
     cursor_idx: usize,
+    reply_target: Option<&'a ReplyTarget>,
+    selected_feed_id: Option<u64>,
+    show_help: bool,
+    help_scroll: &'a mut usize,
+    mention_picker: Option<&'a MentionPicker>,
+    mention_query: &'a str,
+    mention_candidates: &'a [MentionCandidate],
     scroll_offset: &'a mut usize,
-    unread_below: usize,
+    unread_below: &'a mut usize,
+    visible_feed_id_range: &'a mut Option<(u64, u64)>,
 }
 
 fn render_tui_frame(state: RenderState<'_>) -> Result<()> {
@@ -1073,7 +2432,7 @@ fn render_tui_frame(state: RenderState<'_>) -> Result<()> {
         );
         write!(
             stdout,
-            " {} {} {} {} {}\r\n",
+            " {} {} {} {} {}\x1b[K\r\n",
             "📺".with(BILI_PINK),
             format!("#{}", state.room_id).with(BILI_CYAN).bold(),
             live_styled,
@@ -1093,7 +2452,7 @@ fn render_tui_frame(state: RenderState<'_>) -> Result<()> {
     };
     let enter_txt = if state.show_enter { "开" } else { "关" };
     let stats_plain = format!(
-        " 🔥 在线 {}  ·  👀 看过 {}  ·  👍 点赞 {}  ·  人气 {}  ·  {}  ·  进房提示: {}(Ctrl+T)",
+        " 🔥 在线 {}  ·  👀 看过 {}  ·  👍 点赞 {}  ·  人气 {}  ·  {}  ·  进房提示: {}",
         state.online, state.watched, state.likes, state.popularity, conn_txt, enter_txt
     );
     let stats_trunc = truncate_to_width(&stats_plain, cols.saturating_sub(1));
@@ -1116,49 +2475,104 @@ fn render_tui_frame(state: RenderState<'_>) -> Result<()> {
     let header_rows = 3usize;
     let chat_height = rows.saturating_sub(header_rows + footer_rows).max(2);
 
+    // 若 @ 提及候选浮层处于打开状态，从聊天区底部让出精确行数渲染候选框，避免遮挡输入框光标
+    let max_picker_items = if state.mention_picker.is_some() {
+        chat_height.saturating_sub(3).min(MAX_PICKER_ROWS)
+    } else {
+        0
+    };
+    let (picker_body_rows, picker_total_rows) = if state.mention_picker.is_some() && max_picker_items > 0 {
+        let body = state.mention_candidates.len().clamp(1, max_picker_items);
+        (body, 1 + body)
+    } else {
+        (0, 0)
+    };
+    let viewport_height = chat_height.saturating_sub(picker_total_rows).max(1);
+
     // ── 中部弹幕滚动视口 ──
-    let mut visual_lines: Vec<String> = Vec::with_capacity(chat_height * 2);
-    let content_width = cols.saturating_sub(2).max(20);
+    let mut visual_lines: Vec<(String, u8)> = Vec::with_capacity(viewport_height * 2);
+    // tag: 0 = 普通行, 1 = 选中消息首行, 2 = 选中消息续行
+    let content_width = cols.saturating_sub(3).max(20);
+    let mut selected_range: Option<(usize, usize)> = None;
+    let mut item_ranges: Vec<(u64, usize, usize)> = Vec::with_capacity(state.feed.len());
     for item in state.feed {
-        if !state.show_enter && item.is_enter_event() {
+        if !item.is_visible(state.show_enter) {
             continue;
         }
-        render_feed_item_lines(item, content_width, use_color, &mut visual_lines);
+        let is_selected = state.selected_feed_id == Some(item.id);
+        let start = visual_lines.len();
+        let mut item_lines = Vec::new();
+        render_feed_item_lines(item, content_width, use_color, &mut item_lines);
+        for (idx, line) in item_lines.into_iter().enumerate() {
+            let tag = if is_selected {
+                if idx == 0 { 1 } else { 2 }
+            } else {
+                0
+            };
+            visual_lines.push((line, tag));
+        }
+        if visual_lines.len() > start {
+            item_ranges.push((item.id, start, visual_lines.len()));
+            if is_selected {
+                selected_range = Some((start, visual_lines.len()));
+            }
+        }
     }
 
-    let max_scroll = visual_lines.len().saturating_sub(chat_height);
-    if *state.scroll_offset > max_scroll {
-        *state.scroll_offset = max_scroll;
+    let layout = compute_viewport_layout(
+        visual_lines.len(),
+        viewport_height,
+        selected_range,
+        state.scroll_offset,
+        state.unread_below,
+    );
+    let mut vis_first: Option<u64> = None;
+    let mut vis_last: Option<u64> = None;
+    for &(id, start, end) in &item_ranges {
+        if end > layout.start_idx && start < layout.end_idx {
+            if vis_first.is_none() {
+                vis_first = Some(id);
+            }
+            vis_last = Some(id);
+        }
     }
+    *state.visible_feed_id_range = vis_first.zip(vis_last);
 
-    let reserve_banner = if *state.scroll_offset > 0 {
-        1usize
-    } else {
-        0usize
-    };
-    let visible_slots = chat_height.saturating_sub(reserve_banner);
-    let end_idx = visual_lines.len().saturating_sub(*state.scroll_offset);
-    let start_idx = end_idx.saturating_sub(visible_slots);
-    let slice = &visual_lines[start_idx..end_idx];
+    let slice = &visual_lines[layout.start_idx..layout.end_idx];
 
-    let empty_top = visible_slots.saturating_sub(slice.len());
+    let empty_top = layout.visible_slots.saturating_sub(slice.len());
     for _ in 0..empty_top {
         write!(stdout, "\x1b[K\r\n").ok();
     }
-    for line in slice {
-        write!(stdout, "\x1b[K {line}\r\n").ok();
+    for (line, sel_tag) in slice {
+        match sel_tag {
+            1 => {
+                if use_color {
+                    write!(stdout, "\x1b[K{}{line}\r\n", "▸ ".with(BILI_PINK).bold()).ok();
+                } else {
+                    write!(stdout, "\x1b[K> {line}\r\n").ok();
+                }
+            }
+            2 => {
+                if use_color {
+                    write!(stdout, "\x1b[K{}{line}\r\n", "│ ".with(BILI_PINK)).ok();
+                } else {
+                    write!(stdout, "\x1b[K| {line}\r\n").ok();
+                }
+            }
+            _ => {
+                write!(stdout, "\x1b[K  {line}\r\n").ok();
+            }
+        }
     }
-    if reserve_banner == 1 {
-        let banner_txt = if state.unread_below > 0 {
+    if layout.show_banner {
+        let banner_txt = if *state.unread_below > 0 {
             format!(
-                " ↓ 历史回看中 (上移 {} 行 · 底部有 {} 条新消息，按 Ctrl+E 恢复实时滚动) ",
-                *state.scroll_offset, state.unread_below
+                " ↓ 历史回看中 (上移 {} 行 · {} 条新消息) ",
+                *state.scroll_offset, *state.unread_below
             )
         } else {
-            format!(
-                " ↓ 历史回看中 (上移 {} 行，按 Ctrl+E 回到底部) ",
-                *state.scroll_offset
-            )
+            format!(" ↓ 历史回看中 (上移 {} 行) ", *state.scroll_offset)
         };
         let trunc = truncate_to_width(&banner_txt, cols.saturating_sub(2));
         if use_color {
@@ -1168,34 +2582,124 @@ fn render_tui_frame(state: RenderState<'_>) -> Result<()> {
         }
     }
 
-    // ── 底部输入框 (3 行圆角框 + 1 行快捷键说明) ──
-    let char_count = state.input_chars.len();
+    // ── @ 提及候选浮层（紧贴输入框上方）──
     let box_inner = cols.saturating_sub(4).max(20);
-    let box_label = if state.can_send {
-        format!("💬 发送弹幕 ({char_count}/{DANMAKU_CHAR_LIMIT}) ")
+    if let Some(picker) = state.mention_picker
+        && picker_total_rows > 0
+    {
+        let total = state.mention_candidates.len();
+        let header_label = if state.mention_query.is_empty() {
+            format!("@ 提及观众 ({total}) ")
+        } else {
+            format!("@ {} ({total}) ", state.mention_query)
+        };
+        let header_trunc = truncate_to_width(&header_label, box_inner.saturating_sub(3));
+        let header_dashes = box_inner.saturating_sub(display_width(&header_trunc) + 2);
+        if use_color {
+            write!(
+                stdout,
+                "\x1b[K {}{}{}\r\n",
+                "╭─ ".dark_grey(),
+                header_trunc.with(BILI_CYAN).bold(),
+                format!("{}╮", "─".repeat(header_dashes)).dark_grey()
+            )
+            .ok();
+        } else {
+            write!(
+                stdout,
+                "\x1b[K ╭─ {}{}╮\r\n",
+                header_trunc,
+                "─".repeat(header_dashes)
+            )
+            .ok();
+        }
+
+        let row_inner = box_inner.saturating_sub(2).max(12);
+        if total == 0 {
+            let empty_msg = pad_to_width(&truncate_to_width("暂无匹配观众", row_inner), row_inner);
+            if use_color {
+                write!(
+                    stdout,
+                    "\x1b[K {} {} {}\r\n",
+                    "│".dark_grey(),
+                    empty_msg.dark_grey(),
+                    "│".dark_grey()
+                )
+                .ok();
+            } else {
+                write!(stdout, "\x1b[K │ {empty_msg} │\r\n").ok();
+            }
+        } else {
+            let win_start = if picker.selected >= picker_body_rows {
+                picker.selected + 1 - picker_body_rows
+            } else {
+                0
+            };
+            let win_end = (win_start + picker_body_rows).min(total);
+            for (offset, cand) in state.mention_candidates[win_start..win_end]
+                .iter()
+                .enumerate()
+            {
+                let abs_idx = win_start + offset;
+                let is_sel = abs_idx == picker.selected;
+                let row = format_mention_picker_row(cand, is_sel, row_inner, use_color);
+                write!(stdout, "\x1b[K {row}\r\n").ok();
+            }
+        }
+    }
+
+    // ── 底部输入框 (3 行圆角框 + 1 行帮助提示) ──
+    let char_count = state.input_chars.len();
+    let count_suffix = format!(" ({char_count}/{DANMAKU_CHAR_LIMIT}) ");
+    let reply_prefix = "💬 回复 ";
+    let reply_at_name = state.reply_target.map(|target| {
+        let budget = box_inner
+            .saturating_sub(display_width(reply_prefix) + display_width(&count_suffix) + 4)
+            .max(6);
+        truncate_to_width(&format!("@{}", target.uname), budget)
+    });
+    let box_label_plain = if !state.can_send {
+        "🔒 游客只读模式 ".to_string()
+    } else if let Some(ref at_name) = reply_at_name {
+        format!("{reply_prefix}{at_name}{count_suffix}")
     } else {
-        "🔒 游客只读模式 (登录后可发弹幕) ".to_string()
+        format!("💬 发送弹幕{count_suffix}")
     };
-    let top_dashes = box_inner.saturating_sub(display_width(&box_label) + 2);
+    let top_dashes = box_inner.saturating_sub(display_width(&box_label_plain) + 2);
     if use_color {
         let count_col = if char_count > DANMAKU_CHAR_LIMIT {
             Color::Red
         } else {
             BILI_PINK
         };
-        write!(
-            stdout,
-            "\x1b[K {}{}{}\r\n",
-            "╭─ ".dark_grey(),
-            box_label.with(count_col).bold(),
-            format!("{}╮", "─".repeat(top_dashes)).dark_grey()
-        )
-        .ok();
+        if let Some(ref at_name) = reply_at_name
+            && state.can_send
+        {
+            write!(
+                stdout,
+                "\x1b[K {}{}{}{}{}\r\n",
+                "╭─ ".dark_grey(),
+                reply_prefix.with(count_col).bold(),
+                at_name.as_str().with(BILI_CYAN).bold(),
+                count_suffix.as_str().with(count_col).bold(),
+                format!("{}╮", "─".repeat(top_dashes)).dark_grey()
+            )
+            .ok();
+        } else {
+            write!(
+                stdout,
+                "\x1b[K {}{}{}\r\n",
+                "╭─ ".dark_grey(),
+                box_label_plain.with(count_col).bold(),
+                format!("{}╮", "─".repeat(top_dashes)).dark_grey()
+            )
+            .ok();
+        }
     } else {
         write!(
             stdout,
             "\x1b[K ╭─ {}{}╮\r\n",
-            box_label,
+            box_label_plain,
             "─".repeat(top_dashes)
         )
         .ok();
@@ -1211,10 +2715,14 @@ fn render_tui_frame(state: RenderState<'_>) -> Result<()> {
 
     let input_row_y = (rows.saturating_sub(3)) as u16;
     if state.input_chars.is_empty() {
-        let placeholder = if state.can_send {
-            "输入弹幕内容，按 Enter 直接发送到直播间..."
-        } else {
+        let placeholder_owned;
+        let placeholder: &str = if !state.can_send {
             "当前未登录，仅可观看实时弹幕（执行 bit auth login 后可发言）"
+        } else if let Some(target) = state.reply_target {
+            placeholder_owned = format!("回复 @{}...", target.uname);
+            &placeholder_owned
+        } else {
+            "输入弹幕..."
         };
         let ph_padded = pad_to_width(&truncate_to_width(placeholder, text_slots), text_slots);
         if use_color {
@@ -1258,20 +2766,185 @@ fn render_tui_frame(state: RenderState<'_>) -> Result<()> {
         write!(stdout, "\x1b[K ╰{}╯\r\n", "─".repeat(box_inner)).ok();
     }
 
-    let help_bar = truncate_to_width(
-        " Enter 发送  ·  /help 指令  ·  ↑/↓ 翻阅  ·  Ctrl+T 进房提示  ·  Ctrl+L 清屏  ·  Esc 清空/退出",
-        cols.saturating_sub(1),
-    );
+    let help_bar = truncate_to_width(" Ctrl+Shift+? 帮助", cols.saturating_sub(1));
     if use_color {
         write!(stdout, "\x1b[K{}", help_bar.as_str().dark_grey()).ok();
     } else {
         write!(stdout, "\x1b[K{help_bar}").ok();
     }
 
-    // 将真实终端光标精确定位到输入框编辑处，完美适配中文输入法候选框跟随
-    let cursor_x = (3 + display_width(prompt_str) + cursor_col_offset) as u16;
-    queue!(stdout, MoveTo(cursor_x, input_row_y), Show).map_err(BiliLiveError::Io)?;
+    if state.show_help {
+        render_help_popup(&mut stdout, cols, rows, use_color, state.help_scroll)?;
+        queue!(stdout, Hide).map_err(BiliLiveError::Io)?;
+    } else {
+        // 将真实终端光标精确定位到输入框编辑处，完美适配中文输入法候选框跟随
+        let cursor_x = (3 + display_width(prompt_str) + cursor_col_offset) as u16;
+        queue!(stdout, MoveTo(cursor_x, input_row_y), Show).map_err(BiliLiveError::Io)?;
+    }
     stdout.flush().map_err(BiliLiveError::Io)?;
+    Ok(())
+}
+
+fn build_help_modal_lines(inner_w: usize, use_color: bool) -> Vec<String> {
+    const SECTIONS: &[(&str, &[(&str, &str)])] = &[
+        (
+            "@ 提及与回复",
+            &[
+                ("Ctrl+P / Ctrl+N", "在评论流中向上 / 向下移动光标（浮层打开时选候选）"),
+                ("r (选中评论时)", "直接回复光标位置的评论（带原弹幕引用）"),
+                ("@关键词", "弹出观众候选（支持昵称或 UID 过滤）"),
+                ("↑/↓ · Tab/Enter", "选择并确认候选（发送后自动清除 @）"),
+                ("Backspace / Esc", "空输入时取消当前 @ 回复状态"),
+            ],
+        ),
+        (
+            "Emacs 行编辑与历史",
+            &[
+                ("Ctrl+B / Ctrl+F", "光标左移 / 右移一字（Alt+B/F 按词移动）"),
+                ("Ctrl+A / Ctrl+E", "移至行首 / 行尾（空输入 Ctrl+E 回到底部）"),
+                ("Ctrl+D / Alt+D", "删光标后一字（空行退出）/ 向后删词"),
+                ("Ctrl+U / Ctrl+K", "删至行首 / 删至行尾（Ctrl+W 向前删词）"),
+                ("↑ / ↓", "切换近期输入历史（自动保留未发草稿）"),
+            ],
+        ),
+        (
+            "弹幕翻屏与控制",
+            &[
+                ("Alt+V / Ctrl+V", "向上 / 向下翻一页（同 PgUp / PgDn）"),
+                ("Alt+< / Alt+>", "跳到弹幕顶部 / 回到底部实时流"),
+                ("Ctrl+T / Ctrl+L", "开关进房提示 / 清空屏幕"),
+                ("Ctrl+Shift+?", "打开 / 关闭本帮助弹窗"),
+                ("Ctrl+G / Esc", "取消浮层/选中/@/输入（空行 Esc 或 Ctrl+C 退出）"),
+            ],
+        ),
+    ];
+
+    let mut lines = Vec::new();
+    let key_col_w = if inner_w >= 48 { 17usize } else { 15usize };
+    let desc_w = inner_w.saturating_sub(2 + key_col_w + 2).max(12);
+    let cont_prefix_w = (2 + key_col_w + 2).min(inner_w.saturating_sub(desc_w));
+    let cont_prefix = " ".repeat(cont_prefix_w);
+
+    for (sec_idx, (sec_title, rows)) in SECTIONS.iter().enumerate() {
+        if sec_idx > 0 {
+            lines.push(" ".repeat(inner_w));
+        }
+        let sec_plain = truncate_to_width(&format!("▸ {sec_title}"), inner_w);
+        let sec_pad = " ".repeat(inner_w.saturating_sub(display_width(&sec_plain)));
+        if use_color {
+            lines.push(format!("{}{sec_pad}", sec_plain.as_str().with(BILI_CYAN).bold()));
+        } else {
+            lines.push(format!("{sec_plain}{sec_pad}"));
+        }
+
+        for (key, desc) in *rows {
+            let key_trunc = truncate_to_width(key, key_col_w);
+            let key_padded = pad_to_width(&key_trunc, key_col_w);
+            let wrapped = wrap_to_width(desc, desc_w);
+            for (idx, seg) in wrapped.into_iter().enumerate() {
+                if idx == 0 {
+                    let used = 2 + display_width(&key_padded) + 2 + display_width(&seg);
+                    let trail = " ".repeat(inner_w.saturating_sub(used));
+                    if use_color {
+                        lines.push(format!(
+                            "  {}  {seg}{trail}",
+                            key_padded.as_str().bold()
+                        ));
+                    } else {
+                        lines.push(format!("  {key_padded}  {seg}{trail}"));
+                    }
+                } else {
+                    let used = cont_prefix_w + display_width(&seg);
+                    let trail = " ".repeat(inner_w.saturating_sub(used));
+                    lines.push(format!("{cont_prefix}{seg}{trail}"));
+                }
+            }
+        }
+    }
+    lines
+}
+
+fn render_help_popup(
+    stdout: &mut std::io::Stdout,
+    cols: usize,
+    rows: usize,
+    use_color: bool,
+    help_scroll: &mut usize,
+) -> Result<()> {
+    let box_w = cols.saturating_sub(4).clamp(32, 76).min(cols);
+    let inner_w = box_w.saturating_sub(4).max(16);
+    let content_lines = build_help_modal_lines(inner_w, use_color);
+
+    let max_body_rows = rows.saturating_sub(4).max(3);
+    let body_rows = content_lines.len().min(max_body_rows);
+    let max_scroll = content_lines.len().saturating_sub(body_rows);
+    if *help_scroll > max_scroll {
+        *help_scroll = max_scroll;
+    }
+
+    let box_h = body_rows + 2;
+    let start_x = (cols.saturating_sub(box_w) / 2) as u16;
+    let start_y = (rows.saturating_sub(box_h) / 2) as u16;
+
+    // 顶边
+    let title_plain = " 直播间聊天室帮助 ";
+    let top_inner = box_w.saturating_sub(2);
+    let title_trunc = truncate_to_width(title_plain, top_inner.saturating_sub(2));
+    let top_right_dashes = top_inner.saturating_sub(1 + display_width(&title_trunc));
+    queue!(stdout, MoveTo(start_x, start_y)).map_err(BiliLiveError::Io)?;
+    if use_color {
+        write!(
+            stdout,
+            "\x1b[0m{}{}{}\x1b[0m",
+            "╭─".with(BILI_CYAN),
+            title_trunc.as_str().with(BILI_PINK).bold(),
+            format!("{}╮", "─".repeat(top_right_dashes)).with(BILI_CYAN)
+        )
+        .ok();
+    } else {
+        write!(stdout, "╭─{title_trunc}{}╮", "─".repeat(top_right_dashes)).ok();
+    }
+
+    // 内容行
+    let visible = &content_lines[*help_scroll..(*help_scroll + body_rows)];
+    for (idx, line) in visible.iter().enumerate() {
+        let y = start_y + 1 + idx as u16;
+        queue!(stdout, MoveTo(start_x, y)).map_err(BiliLiveError::Io)?;
+        if use_color {
+            write!(
+                stdout,
+                "\x1b[0m{} {line} {}\x1b[0m",
+                "│".with(BILI_CYAN),
+                "│".with(BILI_CYAN)
+            )
+            .ok();
+        } else {
+            write!(stdout, "│ {line} │").ok();
+        }
+    }
+
+    // 底边
+    let footer_hint = if max_scroll > 0 {
+        " ↑/↓ 滚动 · Esc 关闭 "
+    } else {
+        " Esc / q 关闭 "
+    };
+    let footer_trunc = truncate_to_width(footer_hint, top_inner.saturating_sub(2));
+    let bot_left_dashes = top_inner.saturating_sub(1 + display_width(&footer_trunc));
+    queue!(stdout, MoveTo(start_x, start_y + 1 + body_rows as u16)).map_err(BiliLiveError::Io)?;
+    if use_color {
+        write!(
+            stdout,
+            "\x1b[0m{}{}{}\x1b[0m",
+            format!("╰{}", "─".repeat(bot_left_dashes)).with(BILI_CYAN),
+            footer_trunc.as_str().dark_grey(),
+            "─╯".with(BILI_CYAN)
+        )
+        .ok();
+    } else {
+        write!(stdout, "╰{}{footer_trunc}─╯", "─".repeat(bot_left_dashes)).ok();
+    }
+
     Ok(())
 }
 
@@ -1307,58 +2980,141 @@ fn render_feed_item_lines(
             is_admin,
             is_self,
             color_rgb,
+            reply_mid,
+            reply_uname,
+            mentions_self,
+            ..
         } => {
+            let max_width = max_width.max(4);
+            let show_uname = !(*is_self && (uname.is_empty() || uname == "我"));
             let mut prefix_plain = format!("{} ", item.time);
             let badge = build_plain_badge(*guard_level, *is_admin, medal.as_ref());
+            if *mentions_self {
+                prefix_plain.push_str("[提及我] ");
+            }
             if *is_self {
-                prefix_plain.push_str("[我] ");
+                if show_uname {
+                    prefix_plain.push_str("[我] ");
+                } else {
+                    prefix_plain.push_str("[我]");
+                }
             } else if !badge.is_empty() {
                 prefix_plain.push_str(&badge);
                 prefix_plain.push(' ');
             }
-            prefix_plain.push_str(uname);
+            if show_uname {
+                prefix_plain.push_str(uname);
+            }
             prefix_plain.push_str(": ");
 
+            let reply_tag = format_reply_tag(*reply_mid, reply_uname.as_deref(), text)
+                .map(|t| truncate_to_width(&t, 24));
+            if let Some(ref rt) = reply_tag {
+                prefix_plain.push_str(rt);
+                prefix_plain.push(' ');
+            }
+
             let prefix_w = display_width(&prefix_plain);
-            let body_w = max_width.saturating_sub(prefix_w).max(12);
-            let wrapped = wrap_to_width(text, body_w);
+            let min_inline_body = 12usize.min(max_width.saturating_sub(2)).max(2);
+            let inline_mode = prefix_w + min_inline_body <= max_width;
 
             let prefix_styled = if use_color {
                 let mut s = format!("{} ", item.time.as_str().dark_grey());
-                if *is_self {
-                    s.push_str(&format!("{} ", "[我]".with(BILI_PINK).bold()));
-                } else if !badge.is_empty() {
-                    s.push_str(&format!("{} ", badge.as_str().with(BILI_CYAN)));
+                if *mentions_self {
+                    s.push_str(&format!("{} ", "[提及我]".yellow().bold()));
                 }
-                let name_styled = if *is_self {
-                    format!("{uname}: ").with(BILI_PINK).bold().to_string()
+                let name_sep = if inline_mode || reply_tag.is_some() {
+                    ": "
                 } else {
-                    format!("{uname}: ").bold().to_string()
+                    ":"
                 };
-                s.push_str(&name_styled);
+                if *is_self {
+                    if show_uname {
+                        s.push_str(&format!("{} ", "[我]".with(BILI_PINK).bold()));
+                        s.push_str(
+                            &format!("{uname}{name_sep}")
+                                .with(BILI_PINK)
+                                .bold()
+                                .to_string(),
+                        );
+                    } else {
+                        s.push_str(
+                            &format!("[我]{name_sep}")
+                                .with(BILI_PINK)
+                                .bold()
+                                .to_string(),
+                        );
+                    }
+                } else {
+                    if !badge.is_empty() {
+                        s.push_str(&format!("{} ", badge.as_str().with(BILI_CYAN)));
+                    }
+                    s.push_str(&format!("{uname}{name_sep}").bold().to_string());
+                }
+                if let Some(ref rt) = reply_tag {
+                    let rt_sep = if inline_mode { " " } else { "" };
+                    let styled_rt = if *mentions_self {
+                        format!("{rt}{rt_sep}").yellow().bold().to_string()
+                    } else {
+                        format!("{rt}{rt_sep}").with(BILI_CYAN).to_string()
+                    };
+                    s.push_str(&styled_rt);
+                }
                 s
             } else {
-                prefix_plain
+                prefix_plain.clone()
             };
 
-            let indent = " ".repeat(prefix_w.min(max_width / 2));
-            for (idx, seg) in wrapped.into_iter().enumerate() {
-                let seg_styled = if use_color && *color_rgb != 0xFFFFFF && *color_rgb != 0 {
+            let style_seg = |seg: String| -> String {
+                if use_color && *mentions_self {
+                    seg.yellow().bold().to_string()
+                } else if use_color && *color_rgb != 0xFFFFFF && *color_rgb != 0 {
                     let r = ((*color_rgb >> 16) & 0xFF) as u8;
                     let g = ((*color_rgb >> 8) & 0xFF) as u8;
                     let b = (*color_rgb & 0xFF) as u8;
                     seg.with(Color::Rgb { r, g, b }).to_string()
                 } else {
                     seg
-                };
-                if idx == 0 {
-                    out.push(format!("{prefix_styled}{seg_styled}"));
+                }
+            };
+
+            if inline_mode {
+                let body_w = (max_width - prefix_w).max(2);
+                let wrapped = wrap_to_width(text, body_w);
+                let indent = " ".repeat(prefix_w.min(max_width / 2));
+                for (idx, seg) in wrapped.into_iter().enumerate() {
+                    let seg_styled = style_seg(seg);
+                    if idx == 0 {
+                        out.push(format!("{prefix_styled}{seg_styled}"));
+                    } else {
+                        out.push(format!("{indent}{seg_styled}"));
+                    }
+                }
+            } else {
+                // 前缀过长时单独占首行并严格截断至 max_width，正文折至下一行缩进渲染，确保不超出终端列宽
+                let header_line = if use_color {
+                    truncate_ansi_to_width(&prefix_styled, max_width)
                 } else {
-                    out.push(format!("{indent}{seg_styled}"));
+                    truncate_to_width(prefix_plain.trim_end(), max_width)
+                };
+                out.push(header_line);
+                if !text.is_empty() {
+                    let indent_w = if max_width >= 24 {
+                        9
+                    } else {
+                        2.min(max_width.saturating_sub(2))
+                    };
+                    let body_w = max_width.saturating_sub(indent_w).max(2);
+                    let indent = " ".repeat(indent_w);
+                    for seg in wrap_to_width(text, body_w) {
+                        out.push(format!("{indent}{}", style_seg(seg)));
+                    }
                 }
             }
         }
-        FeedItemKind::SuperChat { uname, price, text } => {
+        FeedItemKind::SuperChat {
+            uname, price, text, ..
+        } => {
             let line = format!("{} 💎 [SC ¥{price}] {uname}: {text}", item.time);
             for seg in wrap_to_width(&line, max_width) {
                 if use_color {
@@ -1373,6 +3129,7 @@ fn render_feed_item_lines(
             action,
             gift_name,
             num,
+            ..
         } => {
             let line = format!("{} 🎁 {uname} {action} {gift_name} × {num}", item.time);
             let trunc = truncate_to_width(&line, max_width);
@@ -1386,6 +3143,7 @@ fn render_feed_item_lines(
             uname,
             guard_name,
             num,
+            ..
         } => {
             let line = format!("{} ⚓ {uname} 开通了 {guard_name} × {num}", item.time);
             let trunc = truncate_to_width(&line, max_width);
@@ -1395,7 +3153,9 @@ fn render_feed_item_lines(
                 out.push(trunc);
             }
         }
-        FeedItemKind::Interact { uname, kind, medal } => {
+        FeedItemKind::Interact {
+            uname, kind, medal, ..
+        } => {
             let medal_str = medal
                 .as_ref()
                 .map(|(n, lv)| format!("[{n} {lv}] "))
@@ -1439,25 +3199,1023 @@ mod tests {
     }
 
     #[test]
-    fn slash_commands_never_leak_as_public_danmaku() {
-        assert_eq!(parse_chat_submission(""), ChatSubmission::Empty);
-        assert_eq!(parse_chat_submission("/quit"), ChatSubmission::Quit);
-        assert_eq!(parse_chat_submission("/clear"), ChatSubmission::Clear);
-        assert_eq!(parse_chat_submission("/cls"), ChatSubmission::Clear);
-        assert_eq!(parse_chat_submission("/enter"), ChatSubmission::ToggleEnter);
-        assert_eq!(parse_chat_submission("/help"), ChatSubmission::Help);
-        assert_eq!(parse_chat_submission("/?"), ChatSubmission::Help);
-        assert_eq!(
-            parse_chat_submission("/clea"),
-            ChatSubmission::UnknownCommand("/clea".to_string())
+    fn mention_directory_prioritizes_active_users_over_enter_and_deduplicates() {
+        let mut dir = MentionDirectory::new(100, 999);
+        dir.record(100, "Anchor", MentionPriority::Active, "主播", None);
+        dir.record(201, "EnterOld", MentionPriority::Enter, "进房", None);
+        dir.record(
+            202,
+            "Speaker1",
+            MentionPriority::Active,
+            "弹幕",
+            Some("dm-1".into()),
         );
-        assert_eq!(
-            parse_chat_submission("//2333"),
-            ChatSubmission::SendDanmaku("/2333".to_string())
+        dir.record(203, "EnterNew", MentionPriority::Enter, "进房", None);
+        // Self UID should be ignored
+        dir.record(999, "Myself", MentionPriority::Active, "弹幕", None);
+        // Re-entry must not downgrade an active speaker
+        dir.record(202, "Speaker1", MentionPriority::Enter, "进房", None);
+        // EnterOld later sends a gift -> promoted to Active and moved to top
+        dir.record(201, "EnterOld", MentionPriority::Active, "礼物", None);
+
+        let all = dir.query("");
+        let names: Vec<&str> = all.iter().map(|c| c.uname.as_str()).collect();
+        assert_eq!(names, vec!["EnterOld", "Speaker1", "Anchor", "EnterNew"]);
+        assert_eq!(all[0].tag, "礼物");
+        assert_eq!(all[1].last_dmid.as_deref(), Some("dm-1"));
+        assert_eq!(all[3].priority, MentionPriority::Enter);
+
+        // Filtering prefers prefix matches and also supports UID lookup
+        let filtered = dir.query("ent");
+        let f_names: Vec<&str> = filtered.iter().map(|c| c.uname.as_str()).collect();
+        assert_eq!(f_names, vec!["EnterOld", "EnterNew"]);
+
+        let by_uid = dir.query("202");
+        assert_eq!(by_uid.len(), 1);
+        assert_eq!(by_uid[0].uname, "Speaker1");
+    }
+
+    #[test]
+    fn accept_mention_sets_native_reply_or_falls_back_to_plain_text() {
+        let mut picker = Some(MentionPicker {
+            at_idx: 0,
+            selected: 0,
+        });
+        let mut reply_target = None;
+        let mut input: Vec<char> = "@Hop".chars().collect();
+        let mut cursor = input.len();
+
+        let native_cand = MentionCandidate {
+            uid: 12345,
+            uname: "Hope2kz".to_string(),
+            priority: MentionPriority::Active,
+            tag: "弹幕",
+            is_anchor: false,
+            last_dmid: Some("dmid-42".to_string()),
+            last_seq: 1,
+        };
+        accept_mention_candidate(
+            &native_cand,
+            &mut picker,
+            &mut reply_target,
+            &mut input,
+            &mut cursor,
         );
+        assert!(picker.is_none());
+        assert!(input.is_empty());
+        assert_eq!(cursor, 0);
         assert_eq!(
-            parse_chat_submission("主播好"),
-            ChatSubmission::SendDanmaku("主播好".to_string())
+            reply_target,
+            Some(ReplyTarget {
+                uid: 12345,
+                uname: "Hope2kz".to_string(),
+                dmid: Some("dmid-42".to_string()),
+            })
         );
+
+        // Fallback when UID is 0
+        let mut picker2 = Some(MentionPicker {
+            at_idx: 3,
+            selected: 0,
+        });
+        let mut reply2 = None;
+        let mut input2: Vec<char> = "你好 @匿名".chars().collect();
+        let mut cursor2 = input2.len();
+        let fallback_cand = MentionCandidate {
+            uid: 0,
+            uname: "匿名观众".to_string(),
+            priority: MentionPriority::Enter,
+            tag: "进房",
+            is_anchor: false,
+            last_dmid: None,
+            last_seq: 2,
+        };
+        accept_mention_candidate(
+            &fallback_cand,
+            &mut picker2,
+            &mut reply2,
+            &mut input2,
+            &mut cursor2,
+        );
+        assert!(reply2.is_none());
+        let text: String = input2.iter().collect();
+        assert_eq!(text, "你好 @匿名观众 ");
+        assert_eq!(cursor2, input2.len());
+    }
+
+    #[test]
+    fn render_feed_shows_reply_target_and_self_mention_badge() {
+        let item = FeedItem {
+            id: 1,
+            time: "12:00:00".to_string(),
+            kind: FeedItemKind::Danmaku {
+                uid: 1001,
+                uname: "Hope2kz".to_string(),
+                text: "你好呀".to_string(),
+                medal: None,
+                guard_level: 0,
+                is_admin: false,
+                is_self: false,
+                color_rgb: 0xFFFFFF,
+                dmid: Some("dm-1".to_string()),
+                reply_mid: Some(777),
+                reply_uname: Some("QwerProg".to_string()),
+                mentions_self: true,
+            },
+        };
+        let mut lines = Vec::new();
+        render_feed_item_lines(&item, 80, false, &mut lines);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("[提及我]"));
+        assert!(lines[0].contains("@QwerProg"));
+        assert!(lines[0].contains("你好呀"));
+    }
+
+    #[test]
+    fn build_help_modal_lines_aligns_every_row_to_exact_width() {
+        let inner_w = 68usize;
+        let lines = build_help_modal_lines(inner_w, false);
+        assert!(lines.len() >= 18);
+        assert!(lines.iter().any(|l| l.contains("@ 提及与回复")));
+        assert!(lines.iter().any(|l| l.contains("Emacs 行编辑与历史")));
+        assert!(lines.iter().any(|l| l.contains("弹幕翻屏与控制")));
+        for line in &lines {
+            assert_eq!(display_width(line), inner_w, "line width mismatch: {line:?}");
+        }
+    }
+
+    #[test]
+    fn ctrl_p_n_steps_over_replyable_feed_items_and_r_builds_reply() {
+        let mut feed = VecDeque::new();
+        let mut next_id = 1u64;
+        let mut unread = 0usize;
+        push_feed(
+            &mut feed,
+            &mut next_id,
+            "12:00:01".into(),
+            FeedItemKind::Danmaku {
+                uid: 101,
+                uname: "Alice".into(),
+                text: "第一句".into(),
+                medal: None,
+                guard_level: 0,
+                is_admin: false,
+                is_self: false,
+                color_rgb: 0xFFFFFF,
+                dmid: Some("dm-alice".into()),
+                reply_mid: None,
+                reply_uname: None,
+                mentions_self: false,
+            },
+            false,
+            &mut unread,
+        );
+        push_feed(
+            &mut feed,
+            &mut next_id,
+            "12:00:02".into(),
+            FeedItemKind::System {
+                is_error: false,
+                message: "系统消息应跳过".into(),
+            },
+            false,
+            &mut unread,
+        );
+        push_feed(
+            &mut feed,
+            &mut next_id,
+            "12:00:03".into(),
+            FeedItemKind::Danmaku {
+                uid: 999,
+                uname: "我".into(),
+                text: "自己发的应跳过".into(),
+                medal: None,
+                guard_level: 0,
+                is_admin: false,
+                is_self: true,
+                color_rgb: 0xFFFFFF,
+                dmid: None,
+                reply_mid: None,
+                reply_uname: None,
+                mentions_self: false,
+            },
+            false,
+            &mut unread,
+        );
+        push_feed(
+            &mut feed,
+            &mut next_id,
+            "12:00:04".into(),
+            FeedItemKind::Danmaku {
+                uid: 202,
+                uname: "Bob".into(),
+                text: "第二句".into(),
+                medal: None,
+                guard_level: 0,
+                is_admin: false,
+                is_self: false,
+                color_rgb: 0xFFFFFF,
+                dmid: Some("dm-bob".into()),
+                reply_mid: None,
+                reply_uname: None,
+                mentions_self: false,
+            },
+            false,
+            &mut unread,
+        );
+
+        let mut sel = None;
+        // Ctrl+P -> selects Bob (newest replyable)
+        let t1 = step_feed_selection(&feed, &mut sel, true, true, 999, None).unwrap();
+        assert_eq!(t1.uid, 202);
+        assert_eq!(t1.uname, "Bob");
+        assert_eq!(t1.dmid.as_deref(), Some("dm-bob"));
+
+        // Ctrl+P again -> skips self & system, selects Alice
+        let t2 = step_feed_selection(&feed, &mut sel, true, true, 999, None).unwrap();
+        assert_eq!(t2.uid, 101);
+        assert_eq!(t2.uname, "Alice");
+        assert_eq!(t2.dmid.as_deref(), Some("dm-alice"));
+
+        // Apply reply from selected comment
+        let mut reply_target = None;
+        let mut input: Vec<char> = "收到".chars().collect();
+        let mut cursor = input.len();
+        apply_reply_target(t2, &mut reply_target, &mut input, &mut cursor);
+        assert_eq!(
+            reply_target,
+            Some(ReplyTarget {
+                uid: 101,
+                uname: "Alice".into(),
+                dmid: Some("dm-alice".into()),
+            })
+        );
+        assert_eq!(input.iter().collect::<String>(), "收到");
+
+        // Ctrl+N back to Bob, then Ctrl+N past newest exits selection
+        let t3 = step_feed_selection(&feed, &mut sel, false, true, 999, None).unwrap();
+        assert_eq!(t3.uname, "Bob");
+        assert!(step_feed_selection(&feed, &mut sel, false, true, 999, None).is_none());
+        assert!(sel.is_none());
+    }
+
+    #[test]
+    fn emacs_word_motion_and_forward_kill_work_on_mixed_text() {
+        let mut chars: Vec<char> = "hello  world 你好".chars().collect();
+        assert_eq!(backward_word_idx(&chars, chars.len()), 13);
+        assert_eq!(backward_word_idx(&chars, 13), 7);
+        assert_eq!(backward_word_idx(&chars, 7), 0);
+        assert_eq!(forward_word_idx(&chars, 0), 5);
+        assert_eq!(forward_word_idx(&chars, 5), 12);
+
+        assert!(kill_word_forward(&mut chars, 5));
+        assert_eq!(chars.iter().collect::<String>(), "hello 你好");
+    }
+
+    #[test]
+    fn input_history_navigates_and_preserves_draft_like_shell() {
+        let mut hist = InputHistory::default();
+        hist.push("第一条弹幕");
+        hist.push("第一条弹幕"); // consecutive duplicate ignored
+        hist.push("/点歌 稻香");
+        hist.push("第二条弹幕");
+
+        let mut input: Vec<char> = "未发草稿".chars().collect();
+        let mut cursor = input.len();
+
+        assert!(hist.prev(&mut input, &mut cursor));
+        assert_eq!(input.iter().collect::<String>(), "第二条弹幕");
+        assert_eq!(cursor, 5);
+
+        assert!(hist.prev(&mut input, &mut cursor));
+        assert_eq!(input.iter().collect::<String>(), "/点歌 稻香");
+
+        assert!(hist.prev(&mut input, &mut cursor));
+        assert_eq!(input.iter().collect::<String>(), "第一条弹幕");
+
+        // Already at oldest entry
+        assert!(!hist.prev(&mut input, &mut cursor));
+        assert_eq!(input.iter().collect::<String>(), "第一条弹幕");
+
+        // Step forward back to draft
+        assert!(hist.next(&mut input, &mut cursor));
+        assert_eq!(input.iter().collect::<String>(), "/点歌 稻香");
+        assert!(hist.next(&mut input, &mut cursor));
+        assert_eq!(input.iter().collect::<String>(), "第二条弹幕");
+        assert!(hist.next(&mut input, &mut cursor));
+        assert_eq!(input.iter().collect::<String>(), "未发草稿");
+        assert!(!hist.next(&mut input, &mut cursor));
+    }
+
+    #[test]
+    fn help_shortcut_matches_ctrl_shift_question_and_fallbacks() {
+        assert!(is_help_shortcut(
+            KeyCode::Char('?'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT
+        ));
+        assert!(is_help_shortcut(KeyCode::Char('?'), KeyModifiers::CONTROL));
+        assert!(is_help_shortcut(
+            KeyCode::Char('/'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT
+        ));
+        assert!(is_help_shortcut(KeyCode::Char('/'), KeyModifiers::CONTROL));
+        assert!(is_help_shortcut(KeyCode::Char('7'), KeyModifiers::CONTROL));
+
+        assert!(!is_help_shortcut(KeyCode::F(1), KeyModifiers::NONE));
+        assert!(!is_help_shortcut(KeyCode::Char('?'), KeyModifiers::SHIFT));
+        assert!(!is_help_shortcut(KeyCode::Char('?'), KeyModifiers::NONE));
+        assert!(!is_help_shortcut(KeyCode::Char('/'), KeyModifiers::NONE));
+        assert!(!is_help_shortcut(KeyCode::Char('7'), KeyModifiers::NONE));
+        assert!(!is_help_shortcut(KeyCode::Backspace, KeyModifiers::NONE));
+        assert!(!is_help_shortcut(
+            KeyCode::Char('?'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT
+        ));
+    }
+
+    #[test]
+    fn alt_less_greater_supports_kitty_disambiguate_and_standard_forms() {
+        // Standard terminals send '<' / '>' with ALT (or ALT|SHIFT)
+        assert!(is_alt_less(KeyCode::Char('<'), KeyModifiers::ALT));
+        assert!(is_alt_less(
+            KeyCode::Char('<'),
+            KeyModifiers::ALT | KeyModifiers::SHIFT
+        ));
+        assert!(is_alt_greater(KeyCode::Char('>'), KeyModifiers::ALT));
+        assert!(is_alt_greater(
+            KeyCode::Char('>'),
+            KeyModifiers::ALT | KeyModifiers::SHIFT
+        ));
+
+        // Kitty / Ghostty / WezTerm / Foot / Alacritty under DISAMBIGUATE_ESCAPE_CODES
+        assert!(is_alt_less(
+            KeyCode::Char(','),
+            KeyModifiers::ALT | KeyModifiers::SHIFT
+        ));
+        assert!(is_alt_greater(
+            KeyCode::Char('.'),
+            KeyModifiers::ALT | KeyModifiers::SHIFT
+        ));
+
+        // Plain Alt+, / Alt+. without SHIFT must NOT trigger top/bottom jump
+        assert!(!is_alt_less(KeyCode::Char(','), KeyModifiers::ALT));
+        assert!(!is_alt_greater(KeyCode::Char('.'), KeyModifiers::ALT));
+        // Ctrl+Alt combos must NOT match
+        assert!(!is_alt_less(
+            KeyCode::Char('<'),
+            KeyModifiers::ALT | KeyModifiers::CONTROL
+        ));
+        assert!(!is_alt_greater(
+            KeyCode::Char('.'),
+            KeyModifiers::ALT | KeyModifiers::SHIFT | KeyModifiers::CONTROL
+        ));
+    }
+
+    #[test]
+    fn ctrl_and_alt_char_helpers_are_case_insensitive_and_mutually_exclusive() {
+        assert!(is_ctrl_char(KeyCode::Char('p'), KeyModifiers::CONTROL, 'p'));
+        assert!(is_ctrl_char(
+            KeyCode::Char('P'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            'p'
+        ));
+        assert!(!is_ctrl_char(
+            KeyCode::Char('p'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+            'p'
+        ));
+        assert!(is_alt_char(KeyCode::Char('v'), KeyModifiers::ALT, 'v'));
+        assert!(is_alt_char(
+            KeyCode::Char('V'),
+            KeyModifiers::ALT | KeyModifiers::SHIFT,
+            'v'
+        ));
+        assert!(!is_alt_char(
+            KeyCode::Char('v'),
+            KeyModifiers::ALT | KeyModifiers::CONTROL,
+            'v'
+        ));
+    }
+
+    #[test]
+    fn viewport_layout_prevents_zero_scroll_banner_and_resets_unread() {
+        // Scrolled up with unread messages, then selecting the newest item at the bottom
+        let mut scroll_offset = 5usize;
+        let mut unread_below = 7usize;
+        let layout = compute_viewport_layout(30, 10, Some((28, 30)), &mut scroll_offset, &mut unread_below);
+        assert_eq!(scroll_offset, 0);
+        assert_eq!(unread_below, 0);
+        assert!(!layout.show_banner, "must never show '上移 0 行' banner");
+        assert_eq!(layout.visible_slots, 10);
+        assert_eq!((layout.start_idx, layout.end_idx), (20, 30));
+
+        // When everything fits in viewport, scroll and unread are cleared
+        let mut scroll2 = 4usize;
+        let mut unread2 = 3usize;
+        let layout2 = compute_viewport_layout(8, 10, None, &mut scroll2, &mut unread2);
+        assert_eq!(scroll2, 0);
+        assert_eq!(unread2, 0);
+        assert!(!layout2.show_banner);
+        assert_eq!((layout2.start_idx, layout2.end_idx), (0, 8));
+    }
+
+    #[test]
+    fn viewport_layout_has_no_one_row_jitter_and_is_idempotent_across_frames() {
+        // Crossing viewport top from scroll_offset == 0 must settle in a single frame
+        let mut scroll_offset = 0usize;
+        let mut unread_below = 0usize;
+        // total=20, viewport=10 -> bottom viewport is [10..20]; selecting (9, 10) crosses top
+        let frame1 = compute_viewport_layout(20, 10, Some((9, 10)), &mut scroll_offset, &mut unread_below);
+        assert!(frame1.show_banner);
+        assert_eq!(frame1.visible_slots, 9);
+        assert_eq!(frame1.start_idx, 9);
+        assert_eq!(frame1.end_idx, 18);
+        assert_eq!(scroll_offset, 2);
+
+        let scroll_after_frame1 = scroll_offset;
+        let frame2 = compute_viewport_layout(20, 10, Some((9, 10)), &mut scroll_offset, &mut unread_below);
+        assert_eq!(frame2, frame1, "second frame must not jitter by 1 row");
+        assert_eq!(scroll_offset, scroll_after_frame1);
+
+        // Exhaustive idempotency check across viewport sizes, scroll positions, and selection ranges
+        for total in [1usize, 5, 10, 20] {
+            for vh in [1usize, 2, 5, 10] {
+                for init_scroll in [0usize, 1, 3, 15, usize::MAX] {
+                    let ranges: Vec<Option<(usize, usize)>> = vec![
+                        None,
+                        Some((0, 1.min(total))),
+                        Some((0, total)),
+                        Some((total / 2, (total / 2 + 2).min(total))),
+                        Some((total.saturating_sub(1), total)),
+                    ];
+                    for sel in ranges {
+                        let mut off = init_scroll;
+                        let mut unread = 4usize;
+                        let l1 = compute_viewport_layout(total, vh, sel, &mut off, &mut unread);
+                        if off == 0 {
+                            assert!(!l1.show_banner);
+                            assert_eq!(unread, 0);
+                        }
+                        let off_after_1 = off;
+                        let unread_after_1 = unread;
+                        let l2 = compute_viewport_layout(total, vh, sel, &mut off, &mut unread);
+                        assert_eq!(
+                            (l2, off, unread),
+                            (l1, off_after_1, unread_after_1),
+                            "not idempotent for total={total}, vh={vh}, init_scroll={init_scroll}, sel={sel:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn viewport_layout_stabilizes_oversized_selected_comment_without_oscillation() {
+        // Single selected item spans 12 visual lines inside a 6-row viewport
+        let mut scroll_offset = 4usize;
+        let mut unread_below = 2usize;
+        let f1 = compute_viewport_layout(30, 6, Some((8, 20)), &mut scroll_offset, &mut unread_below);
+        assert_eq!(f1.start_idx, 8, "oversized comment must align to top (sel_start)");
+        let off1 = scroll_offset;
+
+        let f2 = compute_viewport_layout(30, 6, Some((8, 20)), &mut scroll_offset, &mut unread_below);
+        assert_eq!(f2, f1);
+        assert_eq!(scroll_offset, off1);
+
+        let f3 = compute_viewport_layout(30, 6, Some((8, 20)), &mut scroll_offset, &mut unread_below);
+        assert_eq!(f3, f1);
+        assert_eq!(scroll_offset, off1);
+    }
+
+    #[test]
+    fn scrolled_up_ctrl_p_and_ctrl_n_start_selection_inside_visible_viewport() {
+        let mut feed = VecDeque::new();
+        let mut next_id = 1u64;
+        let mut unread = 0usize;
+        for i in 1..=8i64 {
+            push_feed(
+                &mut feed,
+                &mut next_id,
+                format!("12:00:0{i}"),
+                FeedItemKind::Danmaku {
+                    uid: 100 + i,
+                    uname: format!("User{i}"),
+                    text: format!("msg {i}"),
+                    medal: None,
+                    guard_level: 0,
+                    is_admin: false,
+                    is_self: false,
+                    color_rgb: 0xFFFFFF,
+                    dmid: Some(format!("dm-{i}")),
+                    reply_mid: None,
+                    reply_uname: None,
+                    mentions_self: false,
+                },
+                false,
+                &mut unread,
+            );
+        }
+
+        // Suppose user scrolled up so only items 3..=5 are visible
+        let mut sel = None;
+        let t_up = step_feed_selection(&feed, &mut sel, true, true, 999, Some((3, 5))).unwrap();
+        assert_eq!(t_up.uname, "User5", "Ctrl+P while scrolled up starts at bottom of visible viewport");
+        assert_eq!(sel, Some(5));
+
+        let mut sel2 = None;
+        let t_down = step_feed_selection(&feed, &mut sel2, false, true, 999, Some((3, 5))).unwrap();
+        assert_eq!(t_down.uname, "User3", "Ctrl+N while scrolled up starts at top of visible viewport");
+        assert_eq!(sel2, Some(3));
+    }
+
+    #[test]
+    fn switching_to_uid_zero_clears_stale_reply_target_in_picker_and_reply() {
+        let old_target = ReplyTarget {
+            uid: 101,
+            uname: "Alice".to_string(),
+            dmid: Some("dm-101".to_string()),
+        };
+
+        // 1. accept_mention_candidate with uid == 0 must clear stale reply_target
+        let mut reply_target = Some(old_target.clone());
+        let mut picker = Some(MentionPicker {
+            at_idx: 0,
+            selected: 0,
+        });
+        let mut input: Vec<char> = "@匿名".chars().collect();
+        let mut cursor = input.len();
+        let uid0_cand = MentionCandidate {
+            uid: 0,
+            uname: "匿名用户".to_string(),
+            priority: MentionPriority::Enter,
+            tag: "进房",
+            is_anchor: false,
+            last_dmid: None,
+            last_seq: 1,
+        };
+        accept_mention_candidate(
+            &uid0_cand,
+            &mut picker,
+            &mut reply_target,
+            &mut input,
+            &mut cursor,
+        );
+        assert!(reply_target.is_none());
+        assert_eq!(input.iter().collect::<String>(), "@匿名用户 ");
+
+        // 2. apply_reply_target with uid == 0 must also clear stale reply_target
+        let mut reply_target2 = Some(old_target);
+        let mut input2: Vec<char> = "你好".chars().collect();
+        let mut cursor2 = input2.len();
+        apply_reply_target(
+            ReplyTarget {
+                uid: 0,
+                uname: "匿名二号".to_string(),
+                dmid: None,
+            },
+            &mut reply_target2,
+            &mut input2,
+            &mut cursor2,
+        );
+        assert!(reply_target2.is_none());
+        assert_eq!(input2.iter().collect::<String>(), "@匿名二号 你好");
+    }
+
+    #[test]
+    fn mention_picker_zero_match_enter_closes_without_sending_and_whitespace_behaves() {
+        let mut dir = MentionDirectory::new(100, 999);
+        dir.record(101, "Alice", MentionPriority::Active, "弹幕", None);
+        dir.record(102, "Bob", MentionPriority::Active, "弹幕", None);
+
+        // MentionDirectory::query(" ") must NOT match all users
+        assert!(dir.query(" ").is_empty());
+
+        // Typing space right after '@' ("@ ") closes the picker immediately
+        let mut picker = Some(MentionPicker {
+            at_idx: 0,
+            selected: 0,
+        });
+        let input_space: Vec<char> = "@ ".chars().collect();
+        let (_, cands_space) =
+            sync_mention_picker(&mut picker, &input_space, input_space.len(), &dir);
+        assert!(picker.is_none());
+        assert!(cands_space.is_empty());
+
+        // Typing whitespace after a non-matching query ("@Alice hello") closes picker instead of sticking
+        let mut picker2 = Some(MentionPicker {
+            at_idx: 0,
+            selected: 0,
+        });
+        let input_after: Vec<char> = "@Alice hello".chars().collect();
+        let (_, cands_after) =
+            sync_mention_picker(&mut picker2, &input_after, input_after.len(), &dir);
+        assert!(picker2.is_none());
+        assert!(cands_after.is_empty());
+
+        // 0-match Enter consumes Enter and closes picker WITHOUT clearing or sending input
+        let mut picker3 = Some(MentionPicker {
+            at_idx: 0,
+            selected: 0,
+        });
+        let mut reply_target = None;
+        let mut input3: Vec<char> = "@NoSuchUser".chars().collect();
+        let mut cursor3 = input3.len();
+        let mut hist = InputHistory::default();
+        let consumed = handle_mention_picker_enter(
+            &mut picker3,
+            &mut reply_target,
+            &mut input3,
+            &mut cursor3,
+            &dir,
+            &mut hist,
+        );
+        assert!(consumed, "0-match Enter must be consumed so incomplete @query is not sent");
+        assert!(picker3.is_none());
+        assert_eq!(input3.iter().collect::<String>(), "@NoSuchUser");
+
+        // Pressing Enter a second time when picker is closed is NOT consumed (allows intentional send)
+        let consumed_again = handle_mention_picker_enter(
+            &mut picker3,
+            &mut reply_target,
+            &mut input3,
+            &mut cursor3,
+            &dir,
+            &mut hist,
+        );
+        assert!(!consumed_again);
+    }
+
+    #[test]
+    fn render_danmaku_never_exceeds_max_width_even_with_very_long_prefix() {
+        use crate::ui::components::display_width_ansi;
+
+        let item = FeedItem {
+            id: 1,
+            time: "12:34:56".to_string(),
+            kind: FeedItemKind::Danmaku {
+                uid: 1001,
+                uname: "一个非常非常非常长的B站观众昵称测试名".to_string(),
+                text: "这是一条在80列终端下带有超长勋章与回复前缀的弹幕内容，必须严格不超宽".to_string(),
+                medal: Some(("超级无敌粉丝牌".to_string(), 35)),
+                guard_level: 1,
+                is_admin: true,
+                is_self: false,
+                color_rgb: 0x00A1D6,
+                dmid: Some("dm-long".to_string()),
+                reply_mid: Some(2002),
+                reply_uname: Some("另一个同样很长的被回复用户名".to_string()),
+                mentions_self: true,
+            },
+        };
+
+        for &max_w in &[77usize, 50, 32, 20] {
+            let mut plain_lines = Vec::new();
+            render_feed_item_lines(&item, max_w, false, &mut plain_lines);
+            assert!(plain_lines.len() >= 2);
+            for line in &plain_lines {
+                assert!(
+                    display_width(line) <= max_w,
+                    "plain line exceeded max_width={max_w}: width={}, line={line:?}",
+                    display_width(line)
+                );
+            }
+
+            let mut colored_lines = Vec::new();
+            render_feed_item_lines(&item, max_w, true, &mut colored_lines);
+            assert!(colored_lines.len() >= 2);
+            for line in &colored_lines {
+                assert!(
+                    display_width_ansi(line) <= max_w,
+                    "colored line exceeded max_width={max_w}: width={}, line={line:?}",
+                    display_width_ansi(line)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn render_self_danmaku_avoids_duplicate_wo_label() {
+        let local_item = FeedItem {
+            id: 1,
+            time: "12:00:00".to_string(),
+            kind: FeedItemKind::Danmaku {
+                uid: 999,
+                uname: String::new(),
+                text: "测试弹幕".to_string(),
+                medal: None,
+                guard_level: 0,
+                is_admin: false,
+                is_self: true,
+                color_rgb: 0xFFFFFF,
+                dmid: None,
+                reply_mid: None,
+                reply_uname: None,
+                mentions_self: false,
+            },
+        };
+        let mut lines = Vec::new();
+        render_feed_item_lines(&local_item, 80, false, &mut lines);
+        assert_eq!(lines, vec!["12:00:00 [我]: 测试弹幕"]);
+
+        // Legacy uname="我" also avoids duplicate "[我] 我:"
+        let legacy_item = FeedItem {
+            id: 2,
+            time: "12:00:01".to_string(),
+            kind: FeedItemKind::Danmaku {
+                uid: 999,
+                uname: "我".to_string(),
+                text: "再来一条".to_string(),
+                medal: None,
+                guard_level: 0,
+                is_admin: false,
+                is_self: true,
+                color_rgb: 0xFFFFFF,
+                dmid: None,
+                reply_mid: None,
+                reply_uname: None,
+                mentions_self: false,
+            },
+        };
+        let mut legacy_lines = Vec::new();
+        render_feed_item_lines(&legacy_item, 80, false, &mut legacy_lines);
+        assert_eq!(legacy_lines, vec!["12:00:01 [我]: 再来一条"]);
+    }
+
+    #[test]
+    fn self_echo_tracker_deduplicates_both_http_first_and_ws_first_orderings() {
+        let t0 = Instant::now();
+        let mut tracker = SelfEchoTracker::default();
+
+        // Case 1: WS broadcast arrives BEFORE HTTP SendDone (race condition)
+        tracker.on_send_start(1, "hello".to_string(), t0);
+        assert!(
+            tracker.on_ws_self_danmaku("hello", t0 + Duration::from_millis(50)),
+            "WS broadcast arriving first should be displayed"
+        );
+        assert!(
+            !tracker.on_http_done(1, t0 + Duration::from_millis(120)),
+            "late HTTP SendDone must be suppressed after WS already displayed it"
+        );
+
+        // Case 2: HTTP SendDone arrives BEFORE WS broadcast
+        tracker.on_send_start(2, "world".to_string(), t0 + Duration::from_millis(200));
+        assert!(
+            tracker.on_http_done(2, t0 + Duration::from_millis(260)),
+            "HTTP SendDone arriving first should display local echo"
+        );
+        assert!(
+            !tracker.on_ws_self_danmaku("world", t0 + Duration::from_millis(320)),
+            "subsequent WS broadcast must be suppressed"
+        );
+
+        // Case 3: HTTP error cleans up pending entry so a later external self-message is still shown
+        tracker.on_send_start(3, "retry".to_string(), t0 + Duration::from_millis(400));
+        tracker.on_http_err(3);
+        assert!(tracker.on_ws_self_danmaku("retry", t0 + Duration::from_millis(450)));
+
+        // Case 4: Two identical rapid messages produce exactly 2 displays across mixed orderings
+        tracker.on_send_start(4, "666".to_string(), t0 + Duration::from_millis(500));
+        tracker.on_send_start(5, "666".to_string(), t0 + Duration::from_millis(510));
+        let mut shown = 0usize;
+        if tracker.on_http_done(5, t0 + Duration::from_millis(550)) {
+            shown += 1;
+        }
+        if tracker.on_ws_self_danmaku("666", t0 + Duration::from_millis(560)) {
+            shown += 1;
+        }
+        if tracker.on_ws_self_danmaku("666", t0 + Duration::from_millis(580)) {
+            shown += 1;
+        }
+        if tracker.on_http_done(4, t0 + Duration::from_millis(600)) {
+            shown += 1;
+        }
+        assert_eq!(shown, 2);
+    }
+
+    #[test]
+    fn mention_picker_row_preserves_tag_in_no_color_and_color_modes() {
+        use crate::ui::components::display_width_ansi;
+
+        let cand = MentionCandidate {
+            uid: 123456789,
+            uname: "一个非常非常非常长到会被截断的观众名字".to_string(),
+            priority: MentionPriority::Active,
+            tag: "主播",
+            is_anchor: true,
+            last_dmid: None,
+            last_seq: 1,
+        };
+
+        let row_inner = 40usize;
+        let plain_row = format_mention_picker_row(&cand, true, row_inner, false);
+        assert!(plain_row.contains("[主播]"), "no-color row must preserve [tag]: {plain_row}");
+        assert!(plain_row.contains("UID:123456789"));
+        assert_eq!(display_width(&plain_row), row_inner + 4); // "│ " + inner + " │"
+
+        let colored_row = format_mention_picker_row(&cand, true, row_inner, true);
+        assert!(colored_row.contains("[主播]"));
+        assert_eq!(display_width_ansi(&colored_row), row_inner + 4);
+    }
+
+    #[test]
+    fn reply_info_filters_anonymous_placeholder_audience() {
+        let anon_dm = FeedItem {
+            id: 1,
+            time: "12:00:00".to_string(),
+            kind: FeedItemKind::Danmaku {
+                uid: 0,
+                uname: "观众".to_string(),
+                text: "hi".to_string(),
+                medal: None,
+                guard_level: 0,
+                is_admin: false,
+                is_self: false,
+                color_rgb: 0xFFFFFF,
+                dmid: None,
+                reply_mid: None,
+                reply_uname: None,
+                mentions_self: false,
+            },
+        };
+        assert!(anon_dm.reply_info(999).is_none());
+
+        let anon_gift = FeedItem {
+            id: 2,
+            time: "12:00:01".to_string(),
+            kind: FeedItemKind::Gift {
+                uid: 0,
+                uname: "观众".to_string(),
+                action: "投喂".to_string(),
+                gift_name: "辣条".to_string(),
+                num: 1,
+            },
+        };
+        assert!(anon_gift.reply_info(999).is_none());
+
+        // Real user whose nickname happens to be "观众" WITH uid > 0 is still allowed
+        let real_dm = FeedItem {
+            id: 3,
+            time: "12:00:02".to_string(),
+            kind: FeedItemKind::Danmaku {
+                uid: 555,
+                uname: "观众".to_string(),
+                text: "hi".to_string(),
+                medal: None,
+                guard_level: 0,
+                is_admin: false,
+                is_self: false,
+                color_rgb: 0xFFFFFF,
+                dmid: None,
+                reply_mid: None,
+                reply_uname: None,
+                mentions_self: false,
+            },
+        };
+        assert!(real_dm.reply_info(999).is_some());
+    }
+
+    #[test]
+    fn viewport_layout_lands_at_bottom_for_full_viewport_tall_newest_comment() {
+        // total=20, vh=6 (banner_slots=5): newest comment spans [14..20] (exact viewport height).
+        // Stepping down from scroll_offset=3 must drop to scroll_offset=0 with no banner clipping line 19.
+        let mut scroll_offset = 3usize;
+        let mut unread_below = 2usize;
+        let f1 = compute_viewport_layout(20, 6, Some((14, 20)), &mut scroll_offset, &mut unread_below);
+        assert_eq!(scroll_offset, 0);
+        assert_eq!(unread_below, 0);
+        assert!(!f1.show_banner);
+        assert_eq!((f1.start_idx, f1.end_idx), (14, 20));
+        assert_eq!(f1.visible_slots, 6);
+
+        let f2 = compute_viewport_layout(20, 6, Some((14, 20)), &mut scroll_offset, &mut unread_below);
+        assert_eq!(f2, f1);
+        assert_eq!(scroll_offset, 0);
+    }
+
+    #[test]
+    fn self_echo_tracker_handles_failed_sibling_and_slow_http_without_duplicates() {
+        let t0 = Instant::now();
+        let mut tracker = SelfEchoTracker::default();
+
+        // Case A: Two identical rapid sends; WS for #2 arrives before SendErr(1) and SendDone(2)
+        tracker.on_send_start(1, "666".to_string(), t0);
+        tracker.on_send_start(2, "666".to_string(), t0 + Duration::from_millis(10));
+        let mut shown = 0usize;
+        if tracker.on_ws_self_danmaku("666", t0 + Duration::from_millis(50)) {
+            shown += 1;
+        }
+        tracker.on_http_err(1);
+        if tracker.on_http_done(2, t0 + Duration::from_millis(120)) {
+            shown += 1;
+        }
+        assert_eq!(
+            shown, 1,
+            "failed sibling must transfer ws_seen so succeeded send #2 does not duplicate"
+        );
+
+        // Case B: Fast WS broadcast followed by slow HTTP response (> 8s, e.g., 12s)
+        tracker.on_send_start(3, "slow-http".to_string(), t0 + Duration::from_secs(1));
+        assert!(
+            tracker.on_ws_self_danmaku("slow-http", t0 + Duration::from_secs(1) + Duration::from_millis(80))
+        );
+        assert!(
+            !tracker.on_http_done(3, t0 + Duration::from_secs(13)),
+            "slow in-flight HTTP response after WS broadcast must still be deduplicated"
+        );
+    }
+
+    #[test]
+    fn scrolled_up_viewport_with_only_non_replyable_items_falls_back_cleanly() {
+        let mut feed = VecDeque::new();
+        let mut next_id = 1u64;
+        let mut unread = 0usize;
+        // id 1: replyable Alice
+        push_feed(
+            &mut feed,
+            &mut next_id,
+            "12:00:01".into(),
+            FeedItemKind::Danmaku {
+                uid: 101,
+                uname: "Alice".into(),
+                text: "above".into(),
+                medal: None,
+                guard_level: 0,
+                is_admin: false,
+                is_self: false,
+                color_rgb: 0xFFFFFF,
+                dmid: None,
+                reply_mid: None,
+                reply_uname: None,
+                mentions_self: false,
+            },
+            false,
+            &mut unread,
+        );
+        // ids 2..=3: non-replyable System + self Danmaku inside visible viewport
+        push_feed(
+            &mut feed,
+            &mut next_id,
+            "12:00:02".into(),
+            FeedItemKind::System {
+                is_error: false,
+                message: "sys".into(),
+            },
+            false,
+            &mut unread,
+        );
+        push_feed(
+            &mut feed,
+            &mut next_id,
+            "12:00:03".into(),
+            FeedItemKind::Danmaku {
+                uid: 999,
+                uname: "我".into(),
+                text: "self".into(),
+                medal: None,
+                guard_level: 0,
+                is_admin: false,
+                is_self: true,
+                color_rgb: 0xFFFFFF,
+                dmid: None,
+                reply_mid: None,
+                reply_uname: None,
+                mentions_self: false,
+            },
+            false,
+            &mut unread,
+        );
+        // id 4: replyable Bob below viewport
+        push_feed(
+            &mut feed,
+            &mut next_id,
+            "12:00:04".into(),
+            FeedItemKind::Danmaku {
+                uid: 202,
+                uname: "Bob".into(),
+                text: "below".into(),
+                medal: None,
+                guard_level: 0,
+                is_admin: false,
+                is_self: false,
+                color_rgb: 0xFFFFFF,
+                dmid: None,
+                reply_mid: None,
+                reply_uname: None,
+                mentions_self: false,
+            },
+            false,
+            &mut unread,
+        );
+
+        let mut sel_up = None;
+        let t_up = step_feed_selection(&feed, &mut sel_up, true, true, 999, Some((2, 3))).unwrap();
+        assert_eq!(t_up.uname, "Alice");
+        assert_eq!(sel_up, Some(1));
+
+        let mut sel_down = None;
+        let t_down = step_feed_selection(&feed, &mut sel_down, false, true, 999, Some((2, 3))).unwrap();
+        assert_eq!(t_down.uname, "Bob");
+        assert_eq!(sel_down, Some(4));
     }
 }
