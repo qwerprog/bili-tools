@@ -1,11 +1,52 @@
 use crate::cli::args::{SearchCommands, SearchUserOrder, SearchVideoOrder};
-use crate::cli::output::{is_json, print_json, print_spacer};
-use crate::error::Result;
+use crate::cli::output::{is_json, print_compact_json, print_json, print_spacer};
+use crate::error::{BiliLiveError, Result};
 use crate::ui::components::{Cell, Column, print_section_header, print_table};
 use crate::ui::theme::BILI_PINK;
-use crate::utils::string::{format_num, strip_html_tags};
+use crate::utils::string::{format_num, strip_html_tags, unescape_html_entities};
 use crate::{user_info, user_warning};
 use crossterm::style::Color;
+use serde_json::Value;
+
+fn search_title_text(mut title: &str) -> String {
+    let mut text = String::with_capacity(title.len());
+    while let Some((prefix, highlighted)) = title.split_once("<em class=\"keyword\">")
+        && let Some((keyword, rest)) = highlighted.split_once("</em>")
+    {
+        text.push_str(prefix);
+        text.push_str(keyword);
+        title = rest;
+    }
+    text.push_str(title);
+    unescape_html_entities(&text)
+}
+
+fn compact_video_search(mut data: Value) -> Value {
+    const PAGE_FIELDS: &[&str] = &["page", "pagesize", "numResults", "numPages", "next", "result"];
+    const VIDEO_FIELDS: &[&str] = &[
+        "type", "bvid", "aid", "arcurl", "title", "author", "mid", "description", "duration",
+        "episode_count_text", "pubdate", "play", "like", "favorites", "review", "tag",
+        "is_pay", "is_charge_video",
+    ];
+
+    if let Some(page) = data.as_object_mut() {
+        page.retain(|field, _| PAGE_FIELDS.contains(&field.as_str()));
+    }
+    if let Some(results) = data.get_mut("result").and_then(Value::as_array_mut) {
+        for result in results.iter_mut().filter_map(Value::as_object_mut) {
+            if result.get("type").and_then(Value::as_str) != Some("video") {
+                continue;
+            }
+            result.retain(|field, _| VIDEO_FIELDS.contains(&field.as_str()));
+            if let Some(title) = result.get_mut("title")
+                && let Some(text) = title.as_str()
+            {
+                *title = Value::String(search_title_text(text));
+            }
+        }
+    }
+    data
+}
 
 pub fn handle_search(cmd: SearchCommands) -> Result<()> {
     let cookies = crate::auth::cookies::read_cookies().ok();
@@ -15,7 +56,11 @@ pub fn handle_search(cmd: SearchCommands) -> Result<()> {
             keyword,
             page,
             order,
+            compact,
         } => {
+            if compact && !is_json() {
+                return Err(BiliLiveError::Input("--compact 需要与 --json 一起使用".into()));
+            }
             let data = crate::api::search::search_videos(
                 &keyword,
                 page,
@@ -24,8 +69,11 @@ pub fn handle_search(cmd: SearchCommands) -> Result<()> {
             )?;
 
             if is_json() {
-                print_json(&data)?;
-                return Ok(());
+                return if compact {
+                    print_compact_json(&compact_video_search(data))
+                } else {
+                    print_json(&data)
+                };
             }
 
             let results = data["result"].as_array();
@@ -286,4 +334,42 @@ pub fn handle_search(cmd: SearchCommands) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn compact_video_search_keeps_mixed_result_order_and_pagination() {
+        let course = json!({"type": "ketang", "title": "Rust 课程", "url": "/cheese/play/ss1"});
+        let data = json!({
+            "page": 2, "pagesize": 20, "numResults": 25, "numPages": 2, "next": 0,
+            "exp_list": {"experiment": true},
+            "result": [
+                {"type": "video", "bvid": "BV1test", "aid": 42,
+                 "title": "<em class=\"keyword\">Rust</em> Vec<T> </em> &amp; <em class=\"keyword\">more</em>",
+                 "description": "完整简介\n第二行", "pic": "//example.invalid/cover"},
+                course.clone(),
+                {"type": "video", "aid": 43, "title": "只有 AV 号"},
+            ],
+        });
+        assert_eq!(
+            compact_video_search(data),
+            json!({
+                "page": 2, "pagesize": 20, "numResults": 25, "numPages": 2, "next": 0,
+                "result": [
+                    {"type": "video", "bvid": "BV1test", "aid": 42,
+                     "title": "Rust Vec<T> </em> & more", "description": "完整简介\n第二行"},
+                    course,
+                    {"type": "video", "aid": 43, "title": "只有 AV 号"},
+                ],
+            })
+        );
+        assert_eq!(
+            compact_video_search(json!({"page": 1, "numResults": 0, "result": []})),
+            json!({"page": 1, "numResults": 0, "result": []}),
+        );
+    }
 }
