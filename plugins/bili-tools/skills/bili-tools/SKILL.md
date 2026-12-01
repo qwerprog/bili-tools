@@ -87,8 +87,9 @@ bit live record 76 --danmaku -w -o live.flv
 ```bash
 bit --json video studio ls
 bit --json video topics --tid 231 --activity-only
-bit --json video upload demo.mp4 --title "标题" --tid 171 --tag "工具,CLI" --topic "活动话题名"
-bit --json video append <BVID> part2.mp4
+# --tid and --tag are required; upload/append need -y in --json mode (only after the user confirms):
+bit --json -y video upload demo.mp4 --title "标题" --tid 122 --tag "工具,CLI" --topic "活动话题名"
+bit --json -y video append <BVID> part2.mp4
 # Replace part 1's video file in place (keeps BV & stats; optional new title; re-review required):
 bit --json video replace <BVID> new.mp4 -p 1 -t "新标题"
 # Edit existing archive metadata (preserves unspecified fields & video parts):

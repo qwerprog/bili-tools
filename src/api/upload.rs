@@ -725,7 +725,36 @@ pub fn normalize_tags(raw: &str) -> Result<String> {
             tags.len()
         )));
     }
+    if let Some(long) = tags.iter().find(|t| t.chars().count() > MAX_TAG_CHARS) {
+        return Err(BiliLiveError::Input(format!(
+            "单个标签不能超过 {MAX_TAG_CHARS} 字：「{long}」"
+        )));
+    }
     Ok(tags.join(","))
+}
+
+/// 单个投稿标签的最大字数
+pub const MAX_TAG_CHARS: usize = 20;
+/// 稿件简介最大字数
+pub const MAX_DESC_CHARS: usize = 2000;
+/// 粉丝动态文案最大字数
+pub const MAX_DYNAMIC_CHARS: usize = 233;
+
+/// 上传前校验简介与动态文案长度，避免数 GB 视频传完后才在提交时被服务端拒绝
+pub fn validate_archive_text(desc: &str, dynamic: &str) -> Result<()> {
+    let desc_len = desc.chars().count();
+    if desc_len > MAX_DESC_CHARS {
+        return Err(BiliLiveError::Input(format!(
+            "稿件简介不能超过 {MAX_DESC_CHARS} 字（当前 {desc_len} 字）"
+        )));
+    }
+    let dyn_len = dynamic.chars().count();
+    if dyn_len > MAX_DYNAMIC_CHARS {
+        return Err(BiliLiveError::Input(format!(
+            "粉丝动态文案不能超过 {MAX_DYNAMIC_CHARS} 字（当前 {dyn_len} 字）"
+        )));
+    }
+    Ok(())
 }
 
 /// 确保活动话题名出现在标签列表中（若尚不存在则置顶插入首位，同时遵守最多 10 个标签限制）
@@ -1149,7 +1178,25 @@ fn build_edit_payload(
     aid: i64,
     videos: Vec<Value>,
     patch: &ArchiveEditPatch,
-) -> Value {
+) -> Result<Value> {
+    // 分区与版权类型若原稿件详情缺失则直接报错，避免静默回退到默认值改掉稿件分区/版权
+    let tid = match patch.tid {
+        Some(t) => u64::from(t),
+        None => arc["tid"].as_u64().filter(|&v| v > 0).ok_or_else(|| {
+            BiliLiveError::Parse("原稿件详情缺少分区 tid，已中止以免误改分区".to_string())
+        })?,
+    };
+    let copyright = match patch.copyright {
+        Some(c) => u64::from(c),
+        None => arc["copyright"]
+            .as_u64()
+            .filter(|&v| v > 0)
+            .ok_or_else(|| {
+                BiliLiveError::Parse(
+                    "原稿件详情缺少版权类型 copyright，已中止以免误改版权".to_string(),
+                )
+            })?,
+    };
     let title = patch
         .title
         .as_deref()
@@ -1162,18 +1209,10 @@ fn build_edit_payload(
         .cover43
         .as_deref()
         .unwrap_or_else(|| arc["cover43"].as_str().unwrap_or(""));
-    let copyright = patch
-        .copyright
-        .map(u64::from)
-        .unwrap_or_else(|| arc["copyright"].as_u64().unwrap_or(1));
     let source = patch
         .source
         .as_deref()
         .unwrap_or_else(|| arc["source"].as_str().unwrap_or(""));
-    let tid = patch
-        .tid
-        .map(u64::from)
-        .unwrap_or_else(|| arc["tid"].as_u64().unwrap_or(171));
     let tag = patch
         .tag
         .as_deref()
@@ -1241,7 +1280,7 @@ fn build_edit_payload(
     {
         payload["human_type2"] = json!(ht2);
     }
-    payload
+    Ok(payload)
 }
 
 /// 提交稿件编辑 (`POST /x/vu/web/edit`)
@@ -1305,7 +1344,7 @@ pub fn append_archive_parts(
         aid,
         merged_videos,
         &ArchiveEditPatch::default(),
-    );
+    )?;
     let data = submit_archive_edit(cookies, &payload, "追加稿件分P失败")?;
     Ok((data, total_parts))
 }
@@ -1385,7 +1424,7 @@ pub fn replace_archive_part(
         title: Some(title.clone()),
         ..ArchiveEditPatch::default()
     };
-    let payload = build_edit_payload(cookies, arc, aid, videos, &patch);
+    let payload = build_edit_payload(cookies, arc, aid, videos, &patch)?;
     let data = submit_archive_edit(cookies, &payload, "替换稿件视频失败")?;
     Ok(ReplaceOutcome {
         data,
@@ -1410,7 +1449,7 @@ pub fn edit_archive_metadata(
         return Err(BiliLiveError::Parse("原稿件详情缺少有效视频分P列表".to_string()));
     }
 
-    let payload = build_edit_payload(cookies, arc, aid, videos, patch);
+    let payload = build_edit_payload(cookies, arc, aid, videos, patch)?;
     let data = submit_archive_edit(cookies, &payload, "编辑稿件元数据失败")?;
     let bvid = data["bvid"]
         .as_str()
@@ -1545,7 +1584,7 @@ mod tests {
             no_reprint: Some(false),
             ..ArchiveEditPatch::default()
         };
-        let payload = build_edit_payload(&cookies, &arc, 42, videos.clone(), &patch);
+        let payload = build_edit_payload(&cookies, &arc, 42, videos.clone(), &patch).unwrap();
         assert_eq!(payload["title"], "新标题");
         assert_eq!(
             payload["cover"],
@@ -1572,7 +1611,8 @@ mod tests {
             mission_id: Some(0),
             ..ArchiveEditPatch::default()
         };
-        let cleared = build_edit_payload(&cookies, &arc, 42, videos.clone(), &clear_patch);
+        let cleared =
+            build_edit_payload(&cookies, &arc, 42, videos.clone(), &clear_patch).unwrap();
         assert_eq!(cleared["topic_id"], 0);
         assert_eq!(cleared["mission_id"], 0);
 
@@ -1582,9 +1622,62 @@ mod tests {
             source: Some("https://example.com/orig".to_string()),
             ..ArchiveEditPatch::default()
         };
-        let repost = build_edit_payload(&cookies, &arc, 42, videos, &repost_patch);
+        let repost =
+            build_edit_payload(&cookies, &arc, 42, videos.clone(), &repost_patch).unwrap();
         assert_eq!(repost["copyright"], 2);
         assert_eq!(repost["no_reprint"], 0);
+
+        // Missing tid / copyright in archive detail must fail instead of falling back to defaults
+        let mut no_tid = arc.clone();
+        no_tid.as_object_mut().unwrap().remove("tid");
+        assert!(
+            build_edit_payload(
+                &cookies,
+                &no_tid,
+                42,
+                videos.clone(),
+                &ArchiveEditPatch::default()
+            )
+            .is_err()
+        );
+        // ...unless the patch supplies it explicitly
+        let tid_patch = ArchiveEditPatch {
+            tid: Some(231),
+            ..ArchiveEditPatch::default()
+        };
+        assert_eq!(
+            build_edit_payload(&cookies, &no_tid, 42, videos.clone(), &tid_patch).unwrap()["tid"],
+            231
+        );
+        let mut no_copyright = arc.clone();
+        no_copyright.as_object_mut().unwrap().remove("copyright");
+        assert!(
+            build_edit_payload(
+                &cookies,
+                &no_copyright,
+                42,
+                videos,
+                &ArchiveEditPatch::default()
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn normalize_tags_enforces_per_tag_length() {
+        let ok20 = "字".repeat(MAX_TAG_CHARS);
+        let bad21 = "字".repeat(MAX_TAG_CHARS + 1);
+        assert!(normalize_tags(&format!("广播剧,{ok20}")).is_ok());
+        assert!(normalize_tags(&format!("广播剧,{bad21}")).is_err());
+    }
+
+    #[test]
+    fn validate_archive_text_enforces_desc_and_dynamic_limits() {
+        assert!(validate_archive_text("", "").is_ok());
+        assert!(validate_archive_text(&"简".repeat(MAX_DESC_CHARS), "").is_ok());
+        assert!(validate_archive_text(&"简".repeat(MAX_DESC_CHARS + 1), "").is_err());
+        assert!(validate_archive_text("", &"动".repeat(MAX_DYNAMIC_CHARS)).is_ok());
+        assert!(validate_archive_text("", &"动".repeat(MAX_DYNAMIC_CHARS + 1)).is_err());
     }
 
     #[test]

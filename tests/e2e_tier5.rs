@@ -2225,30 +2225,53 @@ fn t5_biliup_upload_append_studio_live_record_danmaku_and_sub_replies() {
 
     // 1. Fail-fast pre-upload validations (0 network requests!)
     server.reset_requests();
+    let p1s = p1.to_str().unwrap();
+    let long_desc = "简".repeat(2001);
+    let long_tag = "标".repeat(21);
+    let required = ["--tid", "231", "--tag", "广播剧"];
+    let bad_cases: Vec<Vec<&str>> = vec![
+        vec!["--copyright", "2"],
+        vec!["--dtime", "+30m"],
+        vec!["--dtime", "+16d"],
+        vec!["--desc", &long_desc],
+    ];
+    for extra in &bad_cases {
+        let mut argv = vec!["--json", "-y", "video", "upload", p1s];
+        argv.extend_from_slice(&required);
+        argv.extend_from_slice(extra);
+        env.run_bt(&argv).assert_json_err(Some("Input"));
+    }
+    // Per-tag length limit
+    env.run_bt(&[
+        "--json", "-y", "video", "upload", p1s, "--tid", "231", "--tag", &long_tag,
+    ])
+    .assert_json_err(Some("Input"));
+    // --tid / --tag are required (no silent 171 / "视频,日常" defaults)
+    env.run_bt(&["--json", "-y", "video", "upload", p1s, "--tag", "广播剧"])
+        .assert_json_err(Some("Input"));
+    env.run_bt(&["--json", "-y", "video", "upload", p1s, "--tid", "231"])
+        .assert_json_err(Some("Input"));
+    // Public upload / append require -y in --json mode
     env.run_bt(&[
         "--json",
         "video",
         "upload",
-        p1.to_str().unwrap(),
-        "--copyright",
-        "2",
+        p1s,
+        "--tid",
+        "231",
+        "--tag",
+        "广播剧",
     ])
     .assert_json_err(Some("Input"));
-    env.run_bt(&[
-        "--json",
-        "video",
-        "upload",
-        p1.to_str().unwrap(),
-        "--dtime",
-        "+30m",
-    ])
-    .assert_json_err(Some("Input"));
+    env.run_bt(&["--json", "video", "append", "BV1uJ411r7hL", p1s])
+        .assert_json_err(Some("Input"));
     assert!(server.requests().is_empty());
 
     // 2. Multi-P concurrent UPOS chunk upload + cover upload + archive submission
     let up_json = env
         .run_bt(&[
             "--json",
+            "-y",
             "video",
             "up",
             p1.to_str().unwrap(),
@@ -2323,6 +2346,7 @@ fn t5_biliup_upload_append_studio_live_record_danmaku_and_sub_replies() {
     let app_json = env
         .run_bt(&[
             "--json",
+            "-y",
             "video",
             "append",
             "BV1uJ411r7hL",

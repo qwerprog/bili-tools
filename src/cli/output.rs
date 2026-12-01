@@ -115,6 +115,22 @@ pub fn confirm_action_with_tty(prompt: &str, stdin_is_tty: bool) -> Result<bool>
         .map_err(|e| crate::error::BiliLiveError::Input(format!("读取确认输入失败: {e}")))
 }
 
+/// 非交互模式（`--json` 或非 TTY）且未传 `-y` 时立即返回 `Input` 错误，
+/// 供需要先发网络请求才能拼出确认文案的写操作在任何请求之前快速失败。
+pub fn ensure_confirmable_with_tty(stdin_is_tty: bool) -> Result<()> {
+    if is_yes() || (!is_json() && stdin_is_tty) {
+        return Ok(());
+    }
+    Err(crate::error::BiliLiveError::Input(
+        "Confirmation required in non-interactive mode; pass --yes".to_string(),
+    ))
+}
+
+pub fn ensure_confirmable() -> Result<()> {
+    use std::io::IsTerminal;
+    ensure_confirmable_with_tty(std::io::stdin().is_terminal())
+}
+
 /// 在需要确认的破坏性操作前向用户确认
 pub fn confirm_action(prompt: &str) -> Result<bool> {
     use std::io::IsTerminal;
@@ -236,6 +252,22 @@ mod tests {
         // --yes with --json on non-TTY -> Ok(true)
         init_output(true, false, true, false, None);
         assert!(confirm_action_with_tty("confirm?", false).unwrap());
+    }
+
+    #[test]
+    fn ensure_confirmable_fails_fast_only_when_non_interactive_without_yes() {
+        let _lock = TEST_OUTPUT_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let _reset = ResetOutputGuard;
+
+        init_output(false, false, false, false, None);
+        assert!(ensure_confirmable_with_tty(false).is_err());
+        assert!(ensure_confirmable_with_tty(true).is_ok());
+
+        init_output(true, false, false, false, None);
+        assert!(ensure_confirmable_with_tty(true).is_err());
+
+        init_output(true, false, true, false, None);
+        assert!(ensure_confirmable_with_tty(false).is_ok());
     }
 
     struct BrokenPipeWriter;
