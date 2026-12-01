@@ -125,7 +125,7 @@ bit video like BV1hp4y1k7SV                 # 点赞
 bit video coin BV1hp4y1k7SV -n 2            # 投币 (1-2)
 bit video triple BV1hp4y1k7SV               # 一键三连
 bit video download BV1hp4y1k7SV -p 1 -Q 80 -e hevc --danmaku --subtitle --cover
-bit video upload a.mp4 --title "演示" --tid 171 --tag "工具,CLI" # UPOS 投稿（支持多 P / --line / --cover43 / --topic）
+bit video upload a.mp4 --title "演示" --tid 122 --tag "工具,CLI" # UPOS 投稿（--tid/--tag 必填；支持多 P / --line / --cover43 / --topic；--json 下需 -y）
 bit video append <BVID> b.mp4               # 向已有稿件追加分 P
 bit video replace <BVID> new.mp4 -t "新标题" # 替换稿件视频文件（保留 BV 号，可同时改标题，需重新审核）
 bit video edit <BVID> -t "新标题" --cover43 c4x3.png # 增量编辑稿件元数据（不重传视频，保留未指定字段与分 P）
