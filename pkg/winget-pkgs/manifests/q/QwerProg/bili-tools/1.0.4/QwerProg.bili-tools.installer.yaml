@@ -1,0 +1,20 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.12.0.schema.json
+
+PackageIdentifier: QwerProg.bili-tools
+PackageVersion: 1.0.4
+InstallerLocale: en-US
+InstallerType: zip
+NestedInstallerType: portable
+NestedInstallerFiles:
+  - RelativeFilePath: bit.exe
+    PortableCommandAlias: bit
+ReleaseDate: 2026-12-02
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/qwerprog/bili-tools/releases/download/v1.0.4/bit-v1.0.4-windows-amd64.zip
+    InstallerSha256: c7818f73d6ec449d898a802bb50a978e4739b4be59e73e26922c374ef2198d92
+  - Architecture: arm64
+    InstallerUrl: https://github.com/qwerprog/bili-tools/releases/download/v1.0.4/bit-v1.0.4-windows-arm64.zip
+    InstallerSha256: 32c03d1e98303cb7b925513bdb0b7f5e97feb4834390b7d0a3a28a778b0b8a31
+ManifestType: installer
+ManifestVersion: 1.12.0
