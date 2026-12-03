@@ -5,6 +5,7 @@ use base64::{Engine as _, engine::general_purpose};
 use flate2::read::ZlibDecoder;
 use serde::Serialize;
 use serde_json::Value;
+use std::collections::HashMap;
 use std::io::Read;
 use std::net::TcpStream;
 use std::sync::Arc;
@@ -66,6 +67,10 @@ pub enum LiveEvent {
         reply_mid: Option<i64>,
         #[serde(skip_serializing_if = "Option::is_none")]
         reply_uname: Option<String>,
+        #[serde(skip)]
+        emotes: HashMap<String, String>,
+        #[serde(skip)]
+        sticker_url: Option<String>,
     },
     SuperChat {
         time: String,
@@ -420,6 +425,46 @@ fn skip_pb_field(buf: &[u8], pos: &mut usize, wire_type: u64) -> Option<()> {
     }
 }
 
+/// 从直播 `DANMU_MSG` `extra.emots` 或历史弹幕 `emots` 对象中提取 `[表情名] -> PNG URL` 映射
+pub fn extract_live_emots_map(val: &Value) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let Some(obj) = val.as_object() else {
+        return map;
+    };
+    for (key, entry) in obj {
+        let name = entry["emoji"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(key);
+        if name.is_empty() {
+            continue;
+        }
+        let url = entry["url"].as_str().unwrap_or("").trim().to_string();
+        map.insert(name.to_string(), url);
+    }
+    map
+}
+
+/// 从 `info[0][13]` 或历史弹幕 `emoticon` 字段提取直播间大图贴纸 URL
+pub fn extract_live_sticker_url(val: &Value) -> Option<String> {
+    if let Some(url) = val.get("url").and_then(Value::as_str) {
+        let trimmed = url.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    if let Some(raw_str) = val.as_str()
+        && let Ok(parsed) = serde_json::from_str::<Value>(raw_str)
+        && let Some(url) = parsed.get("url").and_then(Value::as_str)
+    {
+        let trimmed = url.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    None
+}
+
 /// 将 B 站下行命令 JSON 解析为统一的强类型 `LiveEvent`
 pub fn parse_live_command(json: &Value, self_uid: i64) -> Option<LiveEvent> {
     let cmd = json["cmd"].as_str()?;
@@ -487,6 +532,14 @@ pub fn parse_live_command(json: &Value, self_uid: i64) -> Option<LiveEvent> {
             None
         };
 
+        let emotes = extra_json
+            .as_ref()
+            .map(|v| extract_live_emots_map(&v["emots"]))
+            .unwrap_or_default();
+        let sticker_url = meta
+            .and_then(|m| m.get(13))
+            .and_then(extract_live_sticker_url);
+
         let is_admin = sender_arr.and_then(|a| a.get(2)).and_then(Value::as_i64) == Some(1);
 
         let medal = info.get(3).and_then(Value::as_array).and_then(|m| {
@@ -514,6 +567,8 @@ pub fn parse_live_command(json: &Value, self_uid: i64) -> Option<LiveEvent> {
             dmid,
             reply_mid,
             reply_uname,
+            emotes,
+            sticker_url,
         });
     }
 
@@ -1073,6 +1128,56 @@ mod tests {
                 assert_eq!(reply_mid, Some(778899));
                 assert_eq!(reply_uname.as_deref(), Some("被提及观众"));
                 assert!(!is_self);
+            }
+            _ => panic!("expected Danmaku"),
+        }
+    }
+
+    #[test]
+    fn parse_danmaku_extracts_inline_emots_and_room_sticker_without_polluting_json() {
+        let extra = serde_json::json!({
+            "id_str": "dm-emote-1",
+            "emots": {
+                "[doge]": {
+                    "emoji": "[doge]",
+                    "url": "https://i0.hdslb.com/bfs/emote/doge.png"
+                }
+            }
+        })
+        .to_string();
+        let mut meta = vec![serde_json::json!(0); 16];
+        meta[3] = serde_json::json!(16777215);
+        meta[13] = serde_json::json!({
+            "url": "https://i0.hdslb.com/bfs/live/zan.png",
+            "emoticon_unique": "official_147"
+        });
+        meta[15] = serde_json::json!({ "extra": extra });
+
+        let cmd = serde_json::json!({
+            "cmd": "DANMU_MSG",
+            "info": [meta, "哈哈[doge]", [100, "观众甲", 0], [], [], [], 0, 0]
+        });
+
+        let ev = parse_live_command(&cmd, 0).unwrap();
+        // 序列化为 JSON 时不得夹带内部 emotes/sticker_url 字段，保持 NDJSON 协议洁净
+        let serialized = serde_json::to_string(&ev).unwrap();
+        assert!(!serialized.contains("emotes"));
+        assert!(!serialized.contains("sticker_url"));
+
+        match ev {
+            LiveEvent::Danmaku {
+                emotes,
+                sticker_url,
+                ..
+            } => {
+                assert_eq!(
+                    emotes.get("[doge]").map(String::as_str),
+                    Some("https://i0.hdslb.com/bfs/emote/doge.png")
+                );
+                assert_eq!(
+                    sticker_url.as_deref(),
+                    Some("https://i0.hdslb.com/bfs/live/zan.png")
+                );
             }
             _ => panic!("expected Danmaku"),
         }

@@ -3,7 +3,8 @@ use crate::cli::args::LiveCommands;
 use crate::cli::output::{is_json, is_quiet, is_yes, print_json, print_spacer};
 use crate::error::{BiliLiveError, Result};
 use crate::ui::components::{
-    Cell, Column, InfoCard, print_section_header, print_table, render_countdown_bar,
+    Cell, Column, InfoCard, print_section_header, print_table, print_table_with_emotes,
+    render_countdown_bar,
 };
 use crate::ui::theme::{bili_dialoguer_theme, stderr_color_enabled};
 use crate::utils::string::format_num;
@@ -757,12 +758,15 @@ pub(crate) fn handle_live_danmaku(room: String, limit: u32) -> Result<()> {
         return Ok(());
     }
 
-    let cols = [
-        Column::left("时间", 20),
-        Column::left("发送者", 18),
-        Column::left("弹幕内容", 44),
-    ];
-    let rows: Vec<Vec<Cell>> = merged
+    let emote_renderer = crate::ui::emote::EmoteRenderer::from_runtime();
+    let parsed_rows: Vec<(
+        &str,
+        &str,
+        bool,
+        &str,
+        std::collections::HashMap<String, String>,
+        Option<String>,
+    )> = merged
         .iter()
         .map(|item| {
             let timeline = item["timeline"].as_str().unwrap_or("-");
@@ -773,15 +777,38 @@ pub(crate) fn handle_live_danmaku(room: String, limit: u32) -> Result<()> {
                 .unwrap_or("匿名用户");
             let text = item["text"].as_str().unwrap_or("");
             let is_admin = item["isadmin"].as_i64().unwrap_or(0) == 1;
+            let emotes = crate::live::ws::extract_live_emots_map(&item["emots"]);
+            let sticker_url = crate::live::ws::extract_live_sticker_url(&item["emoticon"]);
+            (timeline, nickname, is_admin, text, emotes, sticker_url)
+        })
+        .collect();
+
+    emote_renderer.prefetch_page(
+        parsed_rows
+            .iter()
+            .map(|(_, _, _, text, emotes, sticker)| (*text, emotes, sticker.as_deref())),
+    );
+
+    let cols = [
+        Column::left("时间", 20),
+        Column::left("发送者", 18),
+        Column::left("弹幕内容", 44),
+    ];
+    let rows: Vec<Vec<Cell>> = parsed_rows
+        .into_iter()
+        .map(|(timeline, nickname, is_admin, text, emotes, sticker_url)| {
             let name_cell = if is_admin {
                 Cell::pink(format!("[房管] {nickname}"))
             } else {
                 Cell::cyan(nickname)
             };
-            vec![Cell::muted(timeline), name_cell, Cell::plain(text)]
+            let text_cell = Cell::plain(text)
+                .with_emotes(emotes)
+                .with_sticker(sticker_url);
+            vec![Cell::muted(timeline), name_cell, text_cell]
         })
         .collect();
-    print_table(&cols, &rows);
+    print_table_with_emotes(&cols, &rows, Some(&emote_renderer));
     print_spacer();
     Ok(())
 }
@@ -839,12 +866,16 @@ fn build_room_initial_context(
                 .unwrap_or("观众")
                 .to_string();
             let text = item["text"].as_str().unwrap_or("").to_string();
+            let emotes = crate::live::ws::extract_live_emots_map(&item["emots"]);
+            let sticker_url = crate::live::ws::extract_live_sticker_url(&item["emoticon"]);
             if !text.is_empty() {
                 history_items.push(crate::ui::live_chat::HistoryDanmaku {
                     time: hhmmss,
                     uid,
                     uname: nick,
                     text,
+                    emotes,
+                    sticker_url,
                 });
             }
         }
