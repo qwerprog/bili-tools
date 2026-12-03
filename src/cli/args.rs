@@ -530,6 +530,10 @@ pub enum SearchCommands {
         /// 排序方式
         #[arg(long, value_enum)]
         order: Option<SearchVideoOrder>,
+
+        /// 精简 JSON 输出，保留视频筛选与分页所需的字段
+        #[arg(long)]
+        compact: bool,
     },
 
     /// 搜索用户

@@ -121,10 +121,17 @@ pub fn json_error_value(kind: &str, message: &str) -> serde_json::Value {
 
 /// 以标准格式向 stdout 打印 JSON 结果
 pub fn print_json<T: serde::Serialize>(value: &T) -> Result<()> {
+    write_json(&serde_json::to_string_pretty(value)?)
+}
+
+pub fn print_compact_json<T: serde::Serialize>(value: &T) -> Result<()> {
+    write_json(&serde_json::to_string(value)?)
+}
+
+fn write_json(json: &str) -> Result<()> {
     use std::io::Write;
-    let s = serde_json::to_string_pretty(value)?;
     let mut stdout = std::io::stdout().lock();
-    if let Err(e) = writeln!(stdout, "{}", s)
+    if let Err(e) = writeln!(stdout, "{json}")
         && e.kind() != std::io::ErrorKind::BrokenPipe
     {
         return Err(e.into());

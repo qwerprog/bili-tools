@@ -108,6 +108,7 @@ bit -D live start -a 372 -s                 # 国内直连模式开播（绕过�
 # 搜索发现
 bit search hot --limit 20                   # 查看实时热搜榜
 bit search video "Rust" --order click       # 搜索视频（WBI 签名加密鉴权）
+bit --json search video "Rust" --compact    # 保留整页结果和分页，只精简普通视频字段
 bit search user "Rust" --order fans         # 搜索 UP 主
 bit search live "Study"                     # 搜索直播间
 
@@ -208,6 +209,8 @@ Options:
 > 补充说明：`bit video comment` 包含三级子命令 `post` / `like` / `delete`；画质参数统一使用 `-Q, --quality`（避免与全局 `-q, --quiet` 冲突）；`history list` 分类过滤使用 `-c, --category`（`all` / `archive` / `live` / `article`）。
 >
 > 常用默认参数与扩展选项：`video download` 默认 `-Q 120`、`-e avc`，`-o` 支持 `{title}`、`{bvid}`、`{aid}`、`{p}`、`{page}`、`{p_title}`、`{part}`、`{quality}`、`{codec}` 模板变量；`video danmaku` 默认 `--format xml`；`video subtitle` 默认 `--format srt` 并支持 `--lang <CODE>`；`video comments` 默认 `--sort hot` 且精简 `--json` 冗余装扮字段（可加 `--raw` 获取完整原始返回，`-i` 进入交互式评论 TUI，`--compact` 切换单行表）；`video comment post` 支持 `--root` / `--parent` 回复指定评论，`video comment like` 支持 `--cancel`；`user videos` 支持 `--keyword` 筛选，`user dynamics` 与 `feed` 均支持 `--offset <CURSOR>` 游标翻页。
+
+视频搜索需要让脚本或 Agent 筛选候选时，可用 `--json --compact` 输出单行 JSON。普通视频保留 BV/AV 号、链接、标题、UP 主、简介、时长、发布日期及常用互动数据，标题移除关键词高亮。分页字段和条目顺序保留，课程等其他类型的条目原样返回。单独使用 `--json` 仍会返回完整的搜索数据。
 
 ### 外部依赖边界 (`ffmpeg`)
 

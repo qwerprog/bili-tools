@@ -1086,6 +1086,35 @@ fn smoke_bt_binary_opaque_box_cli_and_mock_server() {
     assert!(reqs.iter().any(|r| {
         r.path == "/x/web-interface/wbi/search/type" && r.has_wbi_signature()
     }));
+    assert_eq!(search_v["result"][0]["pic"], "//example.invalid/cover.jpg");
+
+    server.reset_requests();
+    let compact_output = env_meta.run_bt(&[
+        "--json", "search", "video", "Rust", "--compact", "--page", "2", "--order", "click",
+    ]);
+    let compact = compact_output.assert_json_ok();
+    assert_eq!(compact_output.stdout.lines().count(), 1);
+    assert_eq!(compact["page"], 2);
+    assert_eq!(compact["numResults"], search_v["numResults"]);
+    assert_eq!(compact["result"][0]["bvid"], search_v["result"][0]["bvid"]);
+    assert_eq!(compact["result"][0]["title"], "Mock Rust Video");
+    assert!(compact["result"][0].get("pic").is_none());
+    assert!(server.requests().iter().any(|r| {
+        r.path == "/x/web-interface/wbi/search/type"
+            && r.query_param("page") == Some("2")
+            && r.query_param("order") == Some("click")
+    }));
+    let suffix_json = env_meta
+        .run_bt(&[
+            "search", "video", "Rust", "--compact", "--json", "--page", "2", "--order", "click",
+        ])
+        .assert_json_ok();
+    assert_eq!(suffix_json, compact);
+    server.reset_requests();
+    let missing_json = env_meta.run_bt(&["search", "video", "Rust", "--compact"]);
+    missing_json.assert_exit(1);
+    assert!(missing_json.stderr.contains("--compact") && missing_json.stderr.contains("--json"));
+    assert!(server.requests().is_empty());
 
     // 5. bt --json video info BV1GJ411x7h7
     server.reset_requests();

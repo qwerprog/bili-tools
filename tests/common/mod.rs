@@ -1285,9 +1285,11 @@ fn dispatch(
                     "numResults": 1,
                     "numPages": 1,
                     "result": [{
+                        "type": "video",
                         "bvid": "BV1uJ411r7hL",
                         "aid": 79677524,
                         "title": "Mock <em class=\"keyword\">Rust</em> Video",
+                        "pic": "//example.invalid/cover.jpg",
                         "author": "测试UP主",
                         "mid": 293793435,
                         "play": 12345,
