@@ -877,7 +877,7 @@ fn build_room_initial_context(
             let text = item["text"].as_str().unwrap_or("").to_string();
             let emotes = crate::live::ws::extract_live_emots_map(&item["emots"]);
             let sticker_url = crate::live::ws::extract_live_sticker_url(&item["emoticon"]);
-            if !text.is_empty() {
+            if !text.is_empty() || sticker_url.is_some() {
                 history_items.push(crate::ui::live_chat::HistoryDanmaku {
                     time: hhmmss,
                     uid,

@@ -11,8 +11,8 @@ pub use encode::{
 #[allow(unused_imports)]
 pub use layout::{
     GRAPHIC_EMOTE_DISPLAY_WIDTH, RawToken, RenderedLine, ResolvedSegment, parse_emote_tokens,
-    render_segments_line, segments_display_width, truncate_resolved_segments,
-    wrap_resolved_segments,
+    render_segments_line, sanitize_single_line_text, segments_display_width,
+    truncate_resolved_segments, wrap_resolved_segments,
 };
 
 use clap::ValueEnum;
@@ -106,6 +106,8 @@ impl TerminalEnv {
             .and_then(|s| s.trim().parse::<u32>().ok());
         let is_multiplexer = non_empty("TMUX")
             || non_empty("STY")
+            || non_empty("ZELLIJ")
+            || non_empty("ZELLIJ_SESSION_NAME")
             || term_lower.starts_with("screen")
             || term_lower.starts_with("tmux");
 
@@ -126,11 +128,11 @@ impl TerminalEnv {
 }
 
 /// 根据终端环境变量自动探测最合适的内联图形协议（SSH / 复用器 / 未知终端安全降级为 `Text`）
+///
+/// 优先级：`TERM=dumb` -> SSH/复用器降级 -> 显式 `TERM`（当前活跃终端总是覆写该值，避免嵌套启动
+/// `foot` 时误命中父级继承的 `KITTY_WINDOW_ID`/`GHOSTTY_RESOURCES_DIR`）-> `TERM_PROGRAM`/`LC_TERMINAL`
+/// -> 终端专有环境变量。
 pub fn detect_protocol_from_env(env: &TerminalEnv) -> EmoteProtocol {
-    if env.is_ssh || env.is_multiplexer {
-        return EmoteProtocol::Text;
-    }
-
     let term = env.term.trim().to_ascii_lowercase();
     let prog = env.term_program.trim().to_ascii_lowercase();
     let lc = env.lc_terminal.trim().to_ascii_lowercase();
@@ -139,38 +141,46 @@ pub fn detect_protocol_from_env(env: &TerminalEnv) -> EmoteProtocol {
         return EmoteProtocol::Plain;
     }
 
-    // 1. Kitty Graphics Protocol (kitty / ghostty / wezterm)
-    if env.kitty_window_id
-        || env.ghostty_resources_dir
-        || env.wezterm
-        || term.contains("kitty")
-        || term.contains("ghostty")
-        || matches!(prog.as_str(), "kitty" | "ghostty" | "wezterm")
-    {
+    if env.is_ssh || env.is_multiplexer {
+        return EmoteProtocol::Text;
+    }
+
+    // 1. 当前活跃终端显式设置的 TERM（优先于可能从父终端继承的环境变量）
+    if term.contains("kitty") || term.contains("ghostty") {
         return EmoteProtocol::Kitty;
     }
-
-    // 2. iTerm2 OSC 1337
-    if env.iterm_session_id
-        || matches!(prog.as_str(), "iterm.app" | "iterm2")
-        || lc == "iterm2"
-    {
-        return EmoteProtocol::ITerm2;
-    }
-
-    // 3. Sixel (foot 及其他明确支持 Sixel 的终端)
     if term.starts_with("foot")
         || term.starts_with("mlterm")
         || term.starts_with("yaft")
         || term.starts_with("contour")
         || term.starts_with("xterm-sixel")
         || term.starts_with("vt340")
-        || matches!(
-            prog.as_str(),
-            "foot" | "contour" | "mintty" | "blackbox" | "rio" | "bobcat"
-        )
-        || env.konsole_version.is_some_and(|v| v >= 220400)
     {
+        return EmoteProtocol::Sixel;
+    }
+
+    // 2. TERM_PROGRAM / LC_TERMINAL 标识
+    if matches!(prog.as_str(), "kitty" | "ghostty" | "wezterm") {
+        return EmoteProtocol::Kitty;
+    }
+    if matches!(prog.as_str(), "iterm.app" | "iterm2") || lc == "iterm2" {
+        return EmoteProtocol::ITerm2;
+    }
+    if matches!(
+        prog.as_str(),
+        "foot" | "contour" | "mintty" | "blackbox" | "rio" | "bobcat"
+    ) {
+        return EmoteProtocol::Sixel;
+    }
+
+    // 3. 终端专有环境变量兜底
+    if env.kitty_window_id || env.ghostty_resources_dir || env.wezterm {
+        return EmoteProtocol::Kitty;
+    }
+    if env.iterm_session_id {
+        return EmoteProtocol::ITerm2;
+    }
+    if env.konsole_version.is_some_and(|v| v >= 220400) {
         return EmoteProtocol::Sixel;
     }
 
@@ -289,6 +299,14 @@ impl EmoteRenderer {
         self.protocol() == EmoteProtocol::Sixel
     }
 
+    /// 在 Sixel 模式下重新探测 `TIOCGWINSZ` 单元格像素尺寸；若字号变化则返回 `true`（并已清空旧尺寸内存缓存）
+    pub fn refresh_cell_size(&self) -> bool {
+        if !self.is_sixel() {
+            return false;
+        }
+        self.store.refresh_cell_size(CellPixelSize::detect())
+    }
+
     /// 扫描整页所有 `(文本, API 表情映射, 可选大图贴纸 URL)`，按需加载免登录小黄脸索引并并发预取全部未命中缓存的图片 URL
     pub fn prefetch_page<'a, I>(&self, items: I)
     where
@@ -307,11 +325,10 @@ impl EmoteRenderer {
             }
             for tok in parse_emote_tokens(text) {
                 if let RawToken::Bracket(name) = tok {
-                    if let Some(raw_url) = api_emotes.get(name) {
-                        if let Some(u) = normalize_emote_url(raw_url) {
-                            urls.push(u);
-                        }
+                    if let Some(u) = api_emotes.get(name).and_then(|raw| normalize_emote_url(raw)) {
+                        urls.push(u);
                     } else {
+                        // 未被 API 覆盖或 API URL 为空/无效时，尝试通过免登录小黄脸索引补齐
                         fallback_candidates.push(name.to_string());
                     }
                 }
@@ -328,11 +345,12 @@ impl EmoteRenderer {
         }
 
         if self.is_graphical() && !urls.is_empty() {
-            self.store.prefetch_urls(urls.iter().map(String::as_str));
+            let _ = self.store.prefetch_urls(urls.iter().map(String::as_str));
         }
     }
 
-    /// 供 TUI 非阻塞路径调用：仅做纯内存/词法扫描，返回尚未进入内存缓存的 URL 列表与是否需要后台加载小黄脸索引
+    /// 供 TUI 非阻塞路径调用：纯内存与词法扫描（零磁盘 I/O、零主线程转码），
+    /// 返回尚未进入内存缓存的 URL 列表与仍需后台解析兜底索引的 `[...]` 候选列表。
     pub fn inspect_uncached_for_tui(
         &self,
         text: &str,
@@ -344,10 +362,11 @@ impl EmoteRenderer {
         }
         let mut uncached_urls = Vec::new();
         let mut unresolved_tokens = Vec::new();
+        let graphical = self.is_graphical();
+        let fallback_loaded = self.store.is_fallback_loaded();
 
-        if let Some(su) = sticker_url.and_then(normalize_emote_url)
-            && self.is_graphical()
-            && self.store.get_cached_sequence(&su).is_none()
+        if graphical
+            && let Some(su) = sticker_url.and_then(normalize_emote_url)
             && !self.store.is_known_in_memory(&su)
         {
             uncached_urls.push(su);
@@ -355,22 +374,15 @@ impl EmoteRenderer {
 
         for tok in parse_emote_tokens(text) {
             if let RawToken::Bracket(name) = tok {
-                if let Some(raw_url) = api_emotes.get(name) {
-                    if let Some(u) = normalize_emote_url(raw_url)
-                        && self.is_graphical()
-                        && self.store.get_cached_sequence(&u).is_none()
-                        && !self.store.is_known_in_memory(&u)
-                    {
+                if let Some(u) = api_emotes.get(name).and_then(|raw| normalize_emote_url(raw)) {
+                    if graphical && !self.store.is_known_in_memory(&u) {
                         uncached_urls.push(u);
                     }
-                } else if let Some(u) = self.store.lookup_fallback_url(name, false) {
-                    if self.is_graphical()
-                        && self.store.get_cached_sequence(&u).is_none()
-                        && !self.store.is_known_in_memory(&u)
-                    {
+                } else if let Some(u) = self.store.lookup_fallback_memory_only(name) {
+                    if graphical && !self.store.is_known_in_memory(&u) {
                         uncached_urls.push(u);
                     }
-                } else {
+                } else if !fallback_loaded {
                     unresolved_tokens.push(name.to_string());
                 }
             }
@@ -379,12 +391,12 @@ impl EmoteRenderer {
         (uncached_urls, unresolved_tokens)
     }
 
-    /// 将单段文本解析为带精确列宽与图形序列的逻辑片段列表
-    pub fn resolve_segments(
+    fn resolve_segments_inner(
         &self,
         text: &str,
         api_emotes: &HashMap<String, String>,
         allow_fallback_fetch: bool,
+        memory_only: bool,
     ) -> Vec<ResolvedSegment> {
         if !self.is_active() || text.is_empty() {
             return vec![ResolvedSegment::Text(text.to_string())];
@@ -394,25 +406,42 @@ impl EmoteRenderer {
         let graphical = self.is_graphical();
         let is_sixel = self.is_sixel();
 
+        let lookup_seq = |url: &str| -> Option<String> {
+            if !graphical {
+                return None;
+            }
+            if memory_only {
+                self.store.get_memory_sequence(url)
+            } else {
+                self.store.get_cached_sequence(url)
+            }
+        };
+
+        let lookup_fallback = |name: &str| -> Option<String> {
+            if memory_only {
+                self.store.lookup_fallback_memory_only(name)
+            } else {
+                self.store.lookup_fallback_url(name, allow_fallback_fetch)
+            }
+        };
+
         for tok in parse_emote_tokens(text) {
             match tok {
                 RawToken::Text(s) => push_resolved_text(&mut out, s),
                 RawToken::Bracket(name) => {
                     if let Some(raw_url) = api_emotes.get(name) {
-                        if graphical
-                            && let Some(seq) = self.store.get_cached_sequence(raw_url)
+                        let resolved_url = normalize_emote_url(raw_url)
+                            .or_else(|| lookup_fallback(name));
+                        if let Some(ref u) = resolved_url
+                            && let Some(seq) = lookup_seq(u)
                         {
                             out.push(ResolvedSegment::Graphic { seq, is_sixel });
                         } else {
                             // 已知表情但处于 Text 模式、URL 为空/无效、或图片下载/解码失败 -> 优雅降级
                             out.push(ResolvedSegment::FallbackEmote(name.to_string()));
                         }
-                    } else if let Some(fb_url) =
-                        self.store.lookup_fallback_url(name, allow_fallback_fetch)
-                    {
-                        if graphical
-                            && let Some(seq) = self.store.get_cached_sequence(&fb_url)
-                        {
+                    } else if let Some(fb_url) = lookup_fallback(name) {
+                        if let Some(seq) = lookup_seq(&fb_url) {
                             out.push(ResolvedSegment::Graphic { seq, is_sixel });
                         } else {
                             out.push(ResolvedSegment::FallbackEmote(name.to_string()));
@@ -431,13 +460,32 @@ impl EmoteRenderer {
         out
     }
 
-    /// 解析直播弹幕文本（同时支持行内 `[doge]` 与直播间大图表情贴纸 `sticker_url`）
-    pub fn resolve_live_danmaku_segments(
+    /// 将单段文本解析为带精确列宽与图形序列的逻辑片段列表
+    pub fn resolve_segments(
+        &self,
+        text: &str,
+        api_emotes: &HashMap<String, String>,
+        allow_fallback_fetch: bool,
+    ) -> Vec<ResolvedSegment> {
+        self.resolve_segments_inner(text, api_emotes, allow_fallback_fetch, false)
+    }
+
+    /// 供 TUI 渲染热路径调用的纯内存版本（零磁盘 I/O、零转码）
+    pub fn resolve_segments_memory_only(
+        &self,
+        text: &str,
+        api_emotes: &HashMap<String, String>,
+    ) -> Vec<ResolvedSegment> {
+        self.resolve_segments_inner(text, api_emotes, false, true)
+    }
+
+    fn resolve_live_danmaku_segments_inner(
         &self,
         text: &str,
         api_emotes: &HashMap<String, String>,
         sticker_url: Option<&str>,
         allow_fallback_fetch: bool,
+        memory_only: bool,
     ) -> Vec<ResolvedSegment> {
         if !self.is_active() {
             return vec![ResolvedSegment::Text(text.to_string())];
@@ -446,21 +494,58 @@ impl EmoteRenderer {
             && !su.trim().is_empty()
         {
             if self.is_graphical()
-                && let Some(seq) = self.store.get_cached_sequence(su)
+                && let Some(norm) = normalize_emote_url(su)
             {
-                return vec![ResolvedSegment::Graphic {
-                    seq,
-                    is_sixel: self.is_sixel(),
-                }];
+                let seq = if memory_only {
+                    self.store.get_memory_sequence(&norm)
+                } else {
+                    self.store.get_cached_sequence(&norm)
+                };
+                if let Some(seq) = seq {
+                    return vec![ResolvedSegment::Graphic {
+                        seq,
+                        is_sixel: self.is_sixel(),
+                    }];
+                }
             }
-            let label = if text.starts_with('[') && text.ends_with(']') {
-                text.to_string()
+            let trimmed = text.trim();
+            let label = if trimmed.is_empty() {
+                "[表情]".to_string()
+            } else if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                trimmed.to_string()
             } else {
-                format!("[{text}]")
+                format!("[{trimmed}]")
             };
             return vec![ResolvedSegment::FallbackEmote(label)];
         }
-        self.resolve_segments(text, api_emotes, allow_fallback_fetch)
+        self.resolve_segments_inner(text, api_emotes, allow_fallback_fetch, memory_only)
+    }
+
+    /// 解析直播弹幕文本（同时支持行内 `[doge]` 与直播间大图表情贴纸 `sticker_url`）
+    pub fn resolve_live_danmaku_segments(
+        &self,
+        text: &str,
+        api_emotes: &HashMap<String, String>,
+        sticker_url: Option<&str>,
+        allow_fallback_fetch: bool,
+    ) -> Vec<ResolvedSegment> {
+        self.resolve_live_danmaku_segments_inner(
+            text,
+            api_emotes,
+            sticker_url,
+            allow_fallback_fetch,
+            false,
+        )
+    }
+
+    /// 供 TUI 渲染热路径调用的直播弹幕纯内存解析（零磁盘 I/O、零转码）
+    pub fn resolve_live_danmaku_segments_memory_only(
+        &self,
+        text: &str,
+        api_emotes: &HashMap<String, String>,
+        sticker_url: Option<&str>,
+    ) -> Vec<ResolvedSegment> {
+        self.resolve_live_danmaku_segments_inner(text, api_emotes, sticker_url, false, true)
     }
 
     /// 自动换行并渲染单段文本（按图形表情宽度 `2` 精确计算折行边界）
@@ -484,7 +569,29 @@ impl EmoteRenderer {
             .collect()
     }
 
+    /// 供 TUI 渲染热路径调用的纯内存换行渲染版本（零磁盘 I/O、零转码）
+    pub fn wrap_and_render_memory_only<F>(
+        &self,
+        text: &str,
+        api_emotes: &HashMap<String, String>,
+        max_width: usize,
+        use_color: bool,
+        paint_sixel_bg: bool,
+        mut style_text: F,
+    ) -> Vec<RenderedLine>
+    where
+        F: FnMut(&str) -> String,
+    {
+        let resolved = self.resolve_segments_memory_only(text, api_emotes);
+        let wrapped = wrap_resolved_segments(&resolved, max_width);
+        wrapped
+            .iter()
+            .map(|line| render_segments_line(line, use_color, paint_sixel_bg, &mut style_text))
+            .collect()
+    }
+
     /// 不换行不截断，直接内联渲染单行（适用于流式弹幕输出）
+    #[cfg(test)]
     pub fn render_inline_line<F>(
         &self,
         text: &str,
@@ -753,5 +860,77 @@ mod tests {
         );
         assert_eq!(plain.text, "赞");
         assert!(!plain.text.contains('\x1b'));
+    }
+
+    #[test]
+    fn explicit_term_wins_over_inherited_parent_terminal_env_and_dumb_ssh_is_plain() {
+        // 从 Ghostty/Kitty 中启动 foot 时，TERM=foot 必须优先判定为 Sixel，不能被父级环境变量误判为 Kitty
+        let foot_in_ghostty = TerminalEnv {
+            term: "foot".to_string(),
+            ghostty_resources_dir: true,
+            kitty_window_id: true,
+            wezterm: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            detect_protocol_from_env(&foot_in_ghostty),
+            EmoteProtocol::Sixel
+        );
+
+        // TERM=dumb 即使在 SSH 下也必须返回 Plain（不输出 ANSI）
+        let dumb_ssh = TerminalEnv {
+            term: "dumb".to_string(),
+            is_ssh: true,
+            ..Default::default()
+        };
+        assert_eq!(detect_protocol_from_env(&dumb_ssh), EmoteProtocol::Plain);
+    }
+
+    #[test]
+    fn tui_inspect_is_memory_only_and_stops_spamming_non_emote_brackets_once_fallback_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(EmoteStore::new(
+            Some(dir.path().to_path_buf()),
+            EmoteProtocol::Sixel,
+            CellPixelSize {
+                cell_w: 10,
+                cell_h: 20,
+            },
+            false,
+        ));
+        let url = "https://example.com/doge.png";
+        store.seed_raw_png(url, &make_test_png(32, 32));
+        let renderer = EmoteRenderer::with_store(store.clone());
+
+        let api_map = HashMap::from([("[doge]".to_string(), url.to_string())]);
+        // 仅有磁盘 raw 缓存时，inspect_uncached_for_tui 绝不在主线程同步转码，而是交由后台预取
+        let (urls, unresolved) =
+            renderer.inspect_uncached_for_tui("你好[doge][非表情]", &api_map, None);
+        assert_eq!(urls, vec![url.to_string()]);
+        assert_eq!(unresolved, vec!["[非表情]".to_string()]);
+        assert!(store.get_memory_sequence(url).is_none());
+
+        // 加载完兜底索引与后台预取后，重复扫描普通方括号不再产生任何后台任务消息
+        store.seed_fallback_index(HashMap::from([(
+            "[笑哭]".to_string(),
+            "https://example.com/xiaoku.png".to_string(),
+        )]));
+        assert!(store.prefetch_urls([url]));
+        let (urls2, unresolved2) =
+            renderer.inspect_uncached_for_tui("你好[doge][非表情][UP][0]", &api_map, None);
+        assert!(urls2.is_empty());
+        assert!(unresolved2.is_empty());
+
+        // API 映射中 URL 为空的 [笑哭] 应自动从兜底索引补齐，而未知 [空地址] 仍降级为文本
+        let xiaoku_url = "https://example.com/xiaoku.png";
+        store.seed_raw_png(xiaoku_url, &make_test_png(32, 32));
+        assert!(store.prefetch_urls([xiaoku_url]));
+        let partial_api = HashMap::from([
+            ("[笑哭]".to_string(), String::new()),
+            ("[空地址]".to_string(), String::new()),
+        ]);
+        let segs = renderer.resolve_segments_memory_only("[笑哭][空地址]", &partial_api);
+        assert!(matches!(segs[0], ResolvedSegment::Graphic { is_sixel: true, .. }));
+        assert_eq!(segs[1], ResolvedSegment::FallbackEmote("[空地址]".to_string()));
     }
 }

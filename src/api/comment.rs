@@ -74,10 +74,30 @@ pub struct ReplyPicture {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ReplyEmote {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub text: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub url: String,
+}
+
+/// 容错反序列化 `content.emote`：兼容 `null`、空数组 `[]`、以及个别异常条目，避免单一表情字段畸形导致整页评论解析失败
+fn deserialize_emote_map<'de, D>(
+    deserializer: D,
+) -> std::result::Result<HashMap<String, ReplyEmote>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Value::deserialize(deserializer)?;
+    let Some(obj) = val.as_object() else {
+        return Ok(HashMap::new());
+    };
+    let mut map = HashMap::with_capacity(obj.len());
+    for (k, v) in obj {
+        if let Ok(em) = serde_json::from_value::<ReplyEmote>(v.clone()) {
+            map.insert(k.clone(), em);
+        }
+    }
+    Ok(map)
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -91,7 +111,7 @@ pub struct ReplyContent {
     )]
     pub pictures: Vec<ReplyPicture>,
     /// B 站评论接口返回的 `[表情名] -> PNG URL` 映射；仅用于终端内联渲染，序列化 JSON 时跳过以保持精简
-    #[serde(default, deserialize_with = "deserialize_null_default", skip_serializing)]
+    #[serde(default, deserialize_with = "deserialize_emote_map", skip_serializing)]
     pub emote: HashMap<String, ReplyEmote>,
 }
 
@@ -242,13 +262,13 @@ impl ReplyItem {
     pub fn emote_map(&self) -> HashMap<String, String> {
         let mut map = HashMap::with_capacity(self.content.emote.len());
         for (key, em) in &self.content.emote {
-            let name = if em.text.trim().is_empty() {
-                key.as_str()
-            } else {
-                em.text.as_str()
-            };
-            if !name.is_empty() {
-                map.insert(name.to_string(), em.url.trim().to_string());
+            let url = em.url.trim().to_string();
+            let text = em.text.trim();
+            if !key.is_empty() {
+                map.insert(key.clone(), url.clone());
+            }
+            if !text.is_empty() && text != key {
+                map.entry(text.to_string()).or_insert(url);
             }
         }
         map
@@ -918,5 +938,42 @@ mod tests {
         assert!(r2.is_up_liked());
         assert!(r2.is_up_replied());
         assert_eq!(r2.location_short(), None);
+    }
+
+    #[test]
+    fn test_emote_deserialization_tolerates_empty_array_and_null_fields() {
+        let payload = serde_json::json!({
+            "page": { "num": 1, "size": 20, "count": 2, "acount": 2 },
+            "replies": [
+                {
+                    "rpid": 101,
+                    "content": {
+                        "message": "空数组兼容",
+                        "emote": []
+                    }
+                },
+                {
+                    "rpid": 102,
+                    "content": {
+                        "message": "空字段兼容[doge]",
+                        "emote": {
+                            "[doge]": { "text": null, "url": null },
+                            "[笑哭]": { "text": " [笑哭] ", "url": " https://i0.hdslb.com/bfs/emote/x.png " },
+                            "[异常]": "not_an_object"
+                        }
+                    }
+                }
+            ]
+        });
+        let page: CommentPageData = serde_json::from_value(payload).unwrap();
+        assert_eq!(page.replies.len(), 2);
+        assert!(page.replies[0].emote_map().is_empty());
+        let map = page.replies[1].emote_map();
+        assert_eq!(map.get("[doge]").map(String::as_str), Some(""));
+        assert_eq!(
+            map.get("[笑哭]").map(String::as_str),
+            Some("https://i0.hdslb.com/bfs/emote/x.png")
+        );
+        assert!(!map.contains_key("[异常]"));
     }
 }

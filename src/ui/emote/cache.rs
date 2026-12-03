@@ -9,8 +9,8 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const EMOTE_HTTP_TIMEOUT_SECS: u64 = 5;
@@ -130,7 +130,32 @@ pub(crate) fn parse_emote_package_response(
     if map.is_empty() { None } else { Some(map) }
 }
 
-fn download_image_bytes(url: &str) -> Option<Vec<u8>> {
+const PNG_MAGIC: &[u8] = b"\x89PNG\r\n\x1a\n";
+
+/// 若为 B 站 BFS 图床的非 PNG 地址（如动图 `.gif`/`.webp`/`.jpg` 且不含 `@` 或 `?`），
+/// 构造静态 PNG 转码兜底地址（`{url}@.png`），无需引入额外图片解码依赖即可兼容非 PNG 表情。
+pub(crate) fn hdslb_png_fallback_url(url: &str) -> Option<String> {
+    if url.contains('@') || url.contains('?') {
+        return None;
+    }
+    let after_scheme = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    let (host, path) = after_scheme.split_once('/')?;
+    let is_hdslb = host.eq_ignore_ascii_case("i0.hdslb.com")
+        || host.eq_ignore_ascii_case("i1.hdslb.com")
+        || host.eq_ignore_ascii_case("i2.hdslb.com")
+        || host.eq_ignore_ascii_case("s1.hdslb.com");
+    if !is_hdslb || !path.starts_with("bfs/") {
+        return None;
+    }
+    if path.to_ascii_lowercase().ends_with(".png") {
+        return None;
+    }
+    Some(format!("{url}@.png"))
+}
+
+fn fetch_raw_image_bytes(url: &str) -> Option<Vec<u8>> {
     let resp = minreq::get(url)
         .with_timeout(EMOTE_HTTP_TIMEOUT_SECS)
         .with_header("User-Agent", DEFAULT_USER_AGENT)
@@ -147,14 +172,38 @@ fn download_image_bytes(url: &str) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+fn download_image_bytes(url: &str) -> Option<Vec<u8>> {
+    let bytes = fetch_raw_image_bytes(url)?;
+    if !bytes.starts_with(PNG_MAGIC)
+        && let Some(png_url) = hdslb_png_fallback_url(url)
+        && let Some(converted) = fetch_raw_image_bytes(&png_url)
+        && converted.starts_with(PNG_MAGIC)
+    {
+        return Some(converted);
+    }
+    Some(bytes)
+}
+
+enum FallbackIndexState {
+    /// 尚未尝试读盘或拉取
+    Unloaded,
+    /// 已尝试读盘且未命中，尚未尝试网络拉取
+    DiskMissing,
+    /// 命中已过期的磁盘缓存（可供非阻塞渲染临时展示，但下次 `allow_fetch=true` 仍会刷新）
+    Stale(HashMap<String, String>),
+    /// 已加载新鲜缓存或本进程已完成一次网络刷新
+    Loaded(HashMap<String, String>),
+}
+
 /// 线程安全的表情原图与编码序列双层缓存（内存 + 磁盘 `~/.cache/bit/emotes/`）
 pub struct EmoteStore {
     cache_dir: Option<PathBuf>,
     protocol: EmoteProtocol,
-    cell: CellPixelSize,
+    cell: RwLock<CellPixelSize>,
     allow_network: bool,
     encoded_mem: RwLock<HashMap<String, Option<String>>>,
-    fallback_index: RwLock<Option<HashMap<String, String>>>,
+    fallback_index: RwLock<FallbackIndexState>,
+    fallback_fetch_lock: Mutex<()>,
 }
 
 impl EmoteStore {
@@ -167,10 +216,11 @@ impl EmoteStore {
         Self {
             cache_dir,
             protocol,
-            cell,
+            cell: RwLock::new(cell),
             allow_network,
             encoded_mem: RwLock::new(HashMap::new()),
-            fallback_index: RwLock::new(None),
+            fallback_index: RwLock::new(FallbackIndexState::Unloaded),
+            fallback_fetch_lock: Mutex::new(()),
         }
     }
 
@@ -178,9 +228,34 @@ impl EmoteStore {
         self.protocol
     }
 
+    pub fn cell_size(&self) -> CellPixelSize {
+        *self.cell.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 终端窗口/字号缩放时更新 Sixel 单元格像素尺寸；若尺寸发生变化则清空内存编码缓存并返回 `true`
+    pub fn refresh_cell_size(&self, new_cell: CellPixelSize) -> bool {
+        if self.protocol != EmoteProtocol::Sixel {
+            return false;
+        }
+        let mut cell_guard = self.cell.write().unwrap_or_else(|e| e.into_inner());
+        if *cell_guard == new_cell {
+            return false;
+        }
+        *cell_guard = new_cell;
+        drop(cell_guard);
+        self.encoded_mem
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        true
+    }
+
     fn proto_cache_subdir(&self) -> Option<String> {
         match self.protocol {
-            EmoteProtocol::Sixel => Some(format!("sixel_{}x{}", self.cell.cell_w, self.cell.cell_h)),
+            EmoteProtocol::Sixel => {
+                let cell = self.cell_size();
+                Some(format!("sixel_v2_{}x{}", cell.cell_w, cell.cell_h))
+            }
             EmoteProtocol::Kitty => Some("kitty_v1".to_string()),
             EmoteProtocol::ITerm2 => Some("iterm2_v1".to_string()),
             EmoteProtocol::Text | EmoteProtocol::Plain => None,
@@ -208,14 +283,27 @@ impl EmoteStore {
 
     fn encode_for_protocol(&self, png_bytes: &[u8]) -> Option<String> {
         match self.protocol {
-            EmoteProtocol::Sixel => encode_sixel_inline(png_bytes, self.cell),
+            EmoteProtocol::Sixel => encode_sixel_inline(png_bytes, self.cell_size()),
             EmoteProtocol::Kitty => encode_kitty_inline(png_bytes),
             EmoteProtocol::ITerm2 => encode_iterm2_inline(png_bytes),
             EmoteProtocol::Text | EmoteProtocol::Plain => None,
         }
     }
 
-    /// 仅查内存与本地磁盘缓存（不发起网络请求；适合 TUI 渲染热路径）
+    /// 纯内存查询（零磁盘 I/O、零转码、零哈希；专供 TUI 主线程渲染热路径使用）
+    pub fn get_memory_sequence(&self, raw_url: &str) -> Option<String> {
+        if !self.protocol.is_graphical() {
+            return None;
+        }
+        let url = normalize_emote_url(raw_url)?;
+        self.encoded_mem
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&url)
+            .and_then(Clone::clone)
+    }
+
+    /// 仅查内存与本地磁盘缓存（不发起网络请求；命中原图缓存时进程内转码并回写编码缓存）
     pub fn get_cached_sequence(&self, raw_url: &str) -> Option<String> {
         if !self.protocol.is_graphical() {
             return None;
@@ -326,13 +414,14 @@ impl EmoteStore {
         encoded
     }
 
-    /// 并发预取一批未命中缓存的表情 URL（最多 8 并发），全部就绪后返回
-    pub fn prefetch_urls<'a, I>(&self, urls: I)
+    /// 并发预取一批未进入内存缓存的表情 URL（磁盘读取/转码与网络下载均并行，最多 8 并发）。
+    /// 返回是否至少有 1 个表情成功变为可用图形序列。
+    pub fn prefetch_urls<'a, I>(&self, urls: I) -> bool
     where
         I: IntoIterator<Item = &'a str>,
     {
         if !self.protocol.is_graphical() {
-            return;
+            return false;
         }
 
         let mut seen = HashSet::new();
@@ -344,23 +433,17 @@ impl EmoteStore {
             if !seen.insert(url.clone()) {
                 continue;
             }
-            if self.get_cached_sequence(&url).is_some() || self.is_known_in_memory(&url) {
+            if self.is_known_in_memory(&url) {
                 continue;
             }
             missing.push(url);
         }
 
         if missing.is_empty() {
-            return;
-        }
-        if !self.allow_network {
-            let mut guard = self.encoded_mem.write().unwrap_or_else(|e| e.into_inner());
-            for url in missing {
-                guard.entry(url).or_insert(None);
-            }
-            return;
+            return false;
         }
 
+        let any_loaded = AtomicBool::new(false);
         let worker_count = missing.len().min(MAX_PREFETCH_WORKERS);
         let next_idx = AtomicUsize::new(0);
         std::thread::scope(|s| {
@@ -371,59 +454,121 @@ impl EmoteStore {
                         if idx >= missing.len() {
                             break;
                         }
-                        let _ = self.fetch_and_encode_one(&missing[idx]);
+                        if self.fetch_and_encode_one(&missing[idx]).is_some() {
+                            any_loaded.store(true, Ordering::Relaxed);
+                        }
                     }
                 });
             }
         });
+        any_loaded.load(Ordering::Relaxed)
     }
 
-    /// 查询免登录「小黄脸」兜底索引（`allow_fetch` 控制未命中磁盘时是否发起网络拉取）
+    /// 免登录「小黄脸」兜底索引是否已加载完毕（命中新鲜磁盘缓存或已完成网络刷新）
+    pub fn is_fallback_loaded(&self) -> bool {
+        matches!(
+            *self
+                .fallback_index
+                .read()
+                .unwrap_or_else(|e| e.into_inner()),
+            FallbackIndexState::Loaded(_)
+        )
+    }
+
+    /// 纯内存查询免登录「小黄脸」兜底索引（零磁盘 I/O，专供 TUI 主线程渲染热路径）
+    pub fn lookup_fallback_memory_only(&self, token: &str) -> Option<String> {
+        let guard = self
+            .fallback_index
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        match &*guard {
+            FallbackIndexState::Loaded(map) | FallbackIndexState::Stale(map) => {
+                map.get(token).cloned()
+            }
+            FallbackIndexState::Unloaded | FallbackIndexState::DiskMissing => None,
+        }
+    }
+
+    /// 查询免登录「小黄脸」兜底索引（`allow_fetch` 控制未命中新鲜磁盘缓存时是否发起网络拉取）
     pub fn lookup_fallback_url(&self, token: &str, allow_fetch: bool) -> Option<String> {
+        let need_disk_probe = {
+            let guard = self
+                .fallback_index
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            match &*guard {
+                FallbackIndexState::Loaded(map) => return map.get(token).cloned(),
+                FallbackIndexState::Stale(map) if !allow_fetch || !self.allow_network => {
+                    return map.get(token).cloned();
+                }
+                FallbackIndexState::DiskMissing if !allow_fetch || !self.allow_network => {
+                    return None;
+                }
+                FallbackIndexState::Unloaded => true,
+                FallbackIndexState::DiskMissing | FallbackIndexState::Stale(_) => false,
+            }
+        };
+
+        // 首次访问时仅探测一次磁盘缓存；过期缓存标记为 Stale 而非 Loaded，确保后续 allow_fetch=true 可正常刷新
+        if need_disk_probe {
+            let disk_state = if let Some(path) = self.index_cache_path()
+                && let Ok(content) = fs::read_to_string(&path)
+                && let Ok(cached) = serde_json::from_str::<CachedEmoteIndex>(&content)
+                && !cached.emotes.is_empty()
+            {
+                let age = now_unix_secs().saturating_sub(cached.fetched_at);
+                if age < INDEX_CACHE_TTL_SECS {
+                    FallbackIndexState::Loaded(cached.emotes)
+                } else {
+                    FallbackIndexState::Stale(cached.emotes)
+                }
+            } else {
+                FallbackIndexState::DiskMissing
+            };
+
+            let mut guard = self
+                .fallback_index
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if matches!(*guard, FallbackIndexState::Unloaded) {
+                *guard = disk_state;
+            }
+            match &*guard {
+                FallbackIndexState::Loaded(map) => return map.get(token).cloned(),
+                FallbackIndexState::Stale(map) if !allow_fetch || !self.allow_network => {
+                    return map.get(token).cloned();
+                }
+                FallbackIndexState::DiskMissing if !allow_fetch || !self.allow_network => {
+                    return None;
+                }
+                _ => {}
+            }
+        }
+
+        if !allow_fetch || !self.allow_network {
+            return self.lookup_fallback_memory_only(token);
+        }
+
+        // 串行化网络刷新，避免多线程重复请求 `/x/emote/package?business=reply&ids=1`
+        let _fetch_guard = self
+            .fallback_fetch_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         {
             let guard = self
                 .fallback_index
                 .read()
                 .unwrap_or_else(|e| e.into_inner());
-            if let Some(ref map) = *guard {
+            if let FallbackIndexState::Loaded(map) = &*guard {
                 return map.get(token).cloned();
             }
         }
 
-        // 先尝试读磁盘索引缓存
-        let mut stale_disk_map: Option<HashMap<String, String>> = None;
-        if let Some(path) = self.index_cache_path()
-            && let Ok(content) = fs::read_to_string(&path)
-            && let Ok(cached) = serde_json::from_str::<CachedEmoteIndex>(&content)
-            && !cached.emotes.is_empty()
-        {
-            let age = now_unix_secs().saturating_sub(cached.fetched_at);
-            if age < INDEX_CACHE_TTL_SECS {
-                let res = cached.emotes.get(token).cloned();
-                let mut guard = self
-                    .fallback_index
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner());
-                *guard = Some(cached.emotes);
-                return res;
-            }
-            stale_disk_map = Some(cached.emotes);
-        }
-
-        if !allow_fetch || !self.allow_network {
-            if let Some(stale) = stale_disk_map {
-                let res = stale.get(token).cloned();
-                let mut guard = self
-                    .fallback_index
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner());
-                *guard = Some(stale);
-                return res;
-            }
-            return None;
-        }
-
         let fetched = fetch_anonymous_small_yellow_face_index();
+        let mut guard = self
+            .fallback_index
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         let resolved_map = match fetched {
             Some(map) => {
                 if let Some(path) = self.index_cache_path() {
@@ -437,21 +582,22 @@ impl EmoteStore {
                 }
                 map
             }
-            None => stale_disk_map.unwrap_or_default(),
+            None => match std::mem::replace(&mut *guard, FallbackIndexState::Unloaded) {
+                FallbackIndexState::Stale(stale) | FallbackIndexState::Loaded(stale) => stale,
+                FallbackIndexState::Unloaded | FallbackIndexState::DiskMissing => HashMap::new(),
+            },
         };
 
         let res = resolved_map.get(token).cloned();
-        let mut guard = self
-            .fallback_index
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        *guard = Some(resolved_map);
+        *guard = FallbackIndexState::Loaded(resolved_map);
         res
     }
 
     /// 预热免登录小黄脸索引（适合后台线程或批量预取阶段提前加载，避免渲染阶段阻塞）
-    pub fn ensure_fallback_index_loaded(&self) {
+    pub fn ensure_fallback_index_loaded(&self) -> bool {
+        let was_loaded = self.is_fallback_loaded();
         let _ = self.lookup_fallback_url("[doge]", true);
+        !was_loaded
     }
 
     #[cfg(test)]
@@ -460,7 +606,7 @@ impl EmoteStore {
             .fallback_index
             .write()
             .unwrap_or_else(|e| e.into_inner());
-        *guard = Some(map);
+        *guard = FallbackIndexState::Loaded(map);
     }
 
     #[cfg(test)]
@@ -701,5 +847,157 @@ mod tests {
             Some(doge_url.as_str())
         );
         assert_eq!(offline.get_cached_sequence(&doge_url), Some(seq_a));
+    }
+
+    #[test]
+    fn stale_fallback_index_read_without_fetch_does_not_block_subsequent_refresh() {
+        let _env_lock = crate::api::client::TEST_ENV_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        struct RestoreApi(Option<String>);
+        impl Drop for RestoreApi {
+            fn drop(&mut self) {
+                unsafe {
+                    match &self.0 {
+                        Some(v) => std::env::set_var("BT_API_BASE_URL", v),
+                        None => std::env::remove_var("BT_API_BASE_URL"),
+                    }
+                }
+            }
+        }
+        let _restore = RestoreApi(std::env::var("BT_API_BASE_URL").ok());
+
+        let dir = tempfile::tempdir().unwrap();
+        // 写入 10 天前的过期磁盘索引
+        let stale_payload = CachedEmoteIndex {
+            fetched_at: now_unix_secs().saturating_sub(10 * 24 * 3600),
+            emotes: HashMap::from([(
+                "[doge]".to_string(),
+                "https://example.com/old_doge.png".to_string(),
+            )]),
+        };
+        write_atomic(
+            &dir.path().join(INDEX_CACHE_FILENAME),
+            &serde_json::to_vec(&stale_payload).unwrap(),
+        )
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let base_srv = base.clone();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut first = String::new();
+            reader.read_line(&mut first).unwrap();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            assert!(first.starts_with("GET /x/emote/package?business=reply&ids=1 "));
+            let body = serde_json::json!({
+                "code": 0,
+                "data": {
+                    "packages": [{
+                        "id": 1,
+                        "emote": [
+                            { "text": "[doge]", "url": format!("{base_srv}/new_doge.png") },
+                            { "text": "[吃瓜]", "url": format!("{base_srv}/chigua.png") }
+                        ]
+                    }]
+                }
+            })
+            .to_string();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+
+        unsafe { std::env::set_var("BT_API_BASE_URL", &base) };
+
+        let store = EmoteStore::new(
+            Some(dir.path().to_path_buf()),
+            EmoteProtocol::Sixel,
+            CellPixelSize::default(),
+            true,
+        );
+
+        // 先用 allow_fetch=false 读取：可返回过期旧条目用于临时展示，但绝不能将状态锁死为 Loaded
+        assert_eq!(
+            store.lookup_fallback_url("[doge]", false).as_deref(),
+            Some("https://example.com/old_doge.png")
+        );
+        assert!(!store.is_fallback_loaded());
+
+        // 随后 allow_fetch=true（如后台刷新）必须正常向服务端拉取最新索引并覆盖磁盘缓存
+        assert_eq!(
+            store.lookup_fallback_url("[吃瓜]", true).as_deref(),
+            Some(format!("{base}/chigua.png").as_str())
+        );
+        assert_eq!(
+            store.lookup_fallback_url("[doge]", false).as_deref(),
+            Some(format!("{base}/new_doge.png").as_str())
+        );
+        assert!(store.is_fallback_loaded());
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn hdslb_png_fallback_and_refresh_cell_size_work() {
+        assert_eq!(
+            hdslb_png_fallback_url("https://i0.hdslb.com/bfs/live/abc.gif").as_deref(),
+            Some("https://i0.hdslb.com/bfs/live/abc.gif@.png")
+        );
+        assert_eq!(
+            hdslb_png_fallback_url("https://i1.hdslb.com/bfs/garb/item/x.webp").as_deref(),
+            Some("https://i1.hdslb.com/bfs/garb/item/x.webp@.png")
+        );
+        assert_eq!(
+            hdslb_png_fallback_url("https://i0.hdslb.com/bfs/emote/a.png"),
+            None
+        );
+        assert_eq!(
+            hdslb_png_fallback_url("https://i0.hdslb.com/bfs/emote/a.gif@64w.webp"),
+            None
+        );
+        assert_eq!(
+            hdslb_png_fallback_url("https://example.com/bfs/a.gif"),
+            None
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let url = "https://example.com/resize_doge.png";
+        let store = EmoteStore::new(
+            Some(dir.path().to_path_buf()),
+            EmoteProtocol::Sixel,
+            CellPixelSize {
+                cell_w: 10,
+                cell_h: 20,
+            },
+            false,
+        );
+        store.seed_raw_png(url, &make_test_png(48, 48));
+        assert!(store.prefetch_urls([url]));
+        let seq_20 = store.get_memory_sequence(url).unwrap();
+        assert!(seq_20.contains("\"1;1;20;20"));
+
+        // 模拟终端字号放大 -> 清空内存缓存并按新像素尺寸从 raw 重编
+        assert!(!store.refresh_cell_size(CellPixelSize {
+            cell_w: 10,
+            cell_h: 20
+        }));
+        assert!(store.refresh_cell_size(CellPixelSize {
+            cell_w: 14,
+            cell_h: 28
+        }));
+        assert!(store.get_memory_sequence(url).is_none());
+        assert!(store.prefetch_urls([url]));
+        let seq_28 = store.get_memory_sequence(url).unwrap();
+        assert!(seq_28.contains("\"1;1;28;28"));
     }
 }

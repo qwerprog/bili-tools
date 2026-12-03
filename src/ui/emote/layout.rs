@@ -84,15 +84,41 @@ pub fn parse_emote_tokens(input: &str) -> Vec<RawToken<'_>> {
 }
 
 fn push_raw_text<'a>(tokens: &mut Vec<RawToken<'a>>, slice: &'a str) {
-    if slice.is_empty() {
-        return;
-    }
-    if let Some(RawToken::Text(_)) = tokens.last() {
-        // 保持切片连续时无需合并分配；只有非连续切片才单独推入
-        tokens.push(RawToken::Text(slice));
-    } else {
+    if !slice.is_empty() {
         tokens.push(RawToken::Text(slice));
     }
+}
+
+/// 将单行表格/流式文本中的 `\r\n`、`\r`、`\n`、`\t` 统一折叠为空格，防止破坏单行对齐与 Sixel 行预留
+pub fn sanitize_single_line_text(input: &str) -> String {
+    if !input.contains(['\r', '\n', '\t']) {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut prev_cr = false;
+    for ch in input.chars() {
+        match ch {
+            '\r' => {
+                out.push(' ');
+                prev_cr = true;
+            }
+            '\n' => {
+                if !prev_cr {
+                    out.push(' ');
+                }
+                prev_cr = false;
+            }
+            '\t' => {
+                out.push(' ');
+                prev_cr = false;
+            }
+            _ => {
+                out.push(ch);
+                prev_cr = false;
+            }
+        }
+    }
+    out
 }
 
 /// 解析后的逻辑渲染片段（带精确显示宽度语义）
@@ -168,7 +194,11 @@ pub fn wrap_resolved_segments(
                         flush_line(&mut lines, &mut cur, &mut cur_w);
                     }
                     first_part = false;
-                    for ch in raw_line.chars() {
+                    for raw_ch in raw_line.chars() {
+                        if raw_ch == '\r' {
+                            continue;
+                        }
+                        let ch = if raw_ch == '\t' { ' ' } else { raw_ch };
                         let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
                         if cur_w + cw > max_width && !cur.is_empty() {
                             flush_line(&mut lines, &mut cur, &mut cur_w);
@@ -474,5 +504,26 @@ mod tests {
         let trunc7 = truncate_resolved_segments(&segs, 7);
         assert_eq!(segments_display_width(&trunc7), 7);
         assert!(trunc7.iter().any(|s| matches!(s, ResolvedSegment::Graphic { .. })));
+    }
+
+    #[test]
+    fn wrap_strips_crlf_and_normalizes_tabs_without_corrupting_lines() {
+        let segs = vec![
+            ResolvedSegment::Text("第一行\tA\r\n第二行\r第三".to_string()),
+            ResolvedSegment::Graphic {
+                seq: "\x1b[sSIXEL\x1b[u\x1b[2C".to_string(),
+                is_sixel: true,
+            },
+        ];
+        let wrapped = wrap_resolved_segments(&segs, 40);
+        assert_eq!(wrapped.len(), 2);
+        let l0 = render_segments_line(&wrapped[0], false, false, |s| s.to_string());
+        let l1 = render_segments_line(&wrapped[1], false, false, |s| s.to_string());
+        assert_eq!(l0.text, "第一行 A");
+        assert!(!l0.text.contains('\r') && !l0.text.contains('\t'));
+        assert!(!l1.text.contains('\r'));
+        assert!(l1.has_sixel);
+
+        assert_eq!(sanitize_single_line_text("A\r\nB\rC\nD\tE"), "A B C D E");
     }
 }

@@ -4,7 +4,7 @@ use crate::ui::components::{
 };
 use crate::ui::emote::EmoteRenderer;
 use crate::ui::theme::{BILI_CYAN, BILI_PINK};
-use crate::utils::string::{display_width, format_timestamp, truncate_to_width};
+use crate::utils::string::{format_timestamp, truncate_to_width};
 use crossterm::style::{Color, Stylize};
 use std::fmt::Write as _;
 
@@ -554,7 +554,6 @@ pub fn print_comments_compact_table_with_emotes(
         })
         .collect();
     print_table_with_emotes(&cols, &rows, Some(emote_renderer));
-    let _ = display_width("");
 }
 
 #[cfg(test)]

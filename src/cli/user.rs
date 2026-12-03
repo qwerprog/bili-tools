@@ -155,10 +155,10 @@ pub(crate) fn extract_dynamic_summary(item: &Value) -> String {
             (true, false) => orig_summary,
             (true, true) => "-".to_string(),
         };
-        return combined.replace('\n', " ");
+        return crate::ui::emote::sanitize_single_line_text(&combined);
     }
 
-    extract_single_dynamic_summary(item).replace('\n', " ")
+    crate::ui::emote::sanitize_single_line_text(&extract_single_dynamic_summary(item))
 }
 
 fn dynamic_type_label(dtype: &str) -> &'static str {
@@ -216,7 +216,13 @@ pub(crate) fn extract_dynamic_emotes(item: &Value) -> HashMap<String, String> {
     }
     if item["orig"].is_object() {
         for (k, v) in extract_dynamic_emotes(&item["orig"]) {
-            map.entry(k).or_insert(v);
+            match map.get_mut(&k) {
+                Some(existing) if existing.is_empty() && !v.is_empty() => *existing = v,
+                Some(_) => {}
+                None => {
+                    map.insert(k, v);
+                }
+            }
         }
     }
     map

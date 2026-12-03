@@ -14,8 +14,8 @@ const DIRECT_PNG_RESIZE_MAX_SIDE: u32 = 96;
 
 /// Sixel 滚动输出行首预留一行序列，避免底行滚屏导致 `\x1b[s`/`\x1b[u` 位置偏移
 pub const SIXEL_LINE_RESERVE: &str = "\n\x1b[1A";
-/// Kitty Graphics 协议清除全部屏幕图像放置（`q=2` 静默抑制终端回包）
-pub const KITTY_DELETE_ALL: &str = "\x1b_Ga=d,d=A,q=2\x1b\\";
+/// Kitty Graphics 协议清除全部屏幕图像放置（`q=2` 静默抑制终端回包，末尾带 `;` 兼容全系列终端）
+pub const KITTY_DELETE_ALL: &str = "\x1b_Ga=d,d=A,q=2;\x1b\\";
 /// DEC 同步输出帧边界（减少 TUI 清图重绘闪烁，不支持的终端会自动忽略）
 pub const SYNC_OUTPUT_BEGIN: &str = "\x1b[?2026h";
 pub const SYNC_OUTPUT_END: &str = "\x1b[?2026l";
@@ -37,28 +37,42 @@ impl Default for CellPixelSize {
 }
 
 impl CellPixelSize {
-    /// 从 `TIOCGWINSZ` 返回的 `(cols, rows, xpixel, ypixel)` 计算单元格像素宽高
-    pub fn from_winsize(cols: u16, rows: u16, xpixel: u16, ypixel: u16) -> Self {
+    /// 从 `TIOCGWINSZ` 返回的 `(cols, rows, xpixel, ypixel)` 计算单元格像素宽高；
+    /// 当像素尺寸无效（如 `0x0`）时返回 `None`，便于调用方在多个来源间回退。
+    pub fn try_from_winsize(cols: u16, rows: u16, xpixel: u16, ypixel: u16) -> Option<Self> {
         if cols == 0 || rows == 0 {
-            return Self::default();
+            return None;
         }
         let cw = (xpixel / cols) as u32;
         let ch = (ypixel / rows) as u32;
         if cw < 4 || ch < 6 {
-            return Self::default();
+            return None;
         }
-        Self {
+        Some(Self {
             cell_w: cw.min(128),
             cell_h: ch.min(256),
-        }
+        })
     }
 
-    /// 通过 `crossterm::terminal::window_size()` (底层调用 Unix `TIOCGWINSZ`) 获取当前终端单元格像素尺寸
+    /// 从 `TIOCGWINSZ` 返回的 `(cols, rows, xpixel, ypixel)` 计算单元格像素宽高（无效时回退安全默认值）
+    #[cfg(test)]
+    pub fn from_winsize(cols: u16, rows: u16, xpixel: u16, ypixel: u16) -> Self {
+        Self::try_from_winsize(cols, rows, xpixel, ypixel).unwrap_or_default()
+    }
+
+    /// 优先直接对 `STDOUT_FILENO` 调用 `TIOCGWINSZ` 获取实际输出终端的单元格像素尺寸，
+    /// 避免在 PTY 包装或 `/dev/tty` 像素为 0 时被 `crossterm::terminal::window_size()` 误读控制终端；
+    /// 若 stdout 未提供有效像素尺寸，再回退到 `crossterm::terminal::window_size()` 与默认值。
     pub fn detect() -> Self {
-        match crossterm::terminal::window_size() {
-            Ok(ws) => Self::from_winsize(ws.columns, ws.rows, ws.width, ws.height),
-            Err(_) => Self::default(),
+        if let Some(cell) = detect_stdout_winsize() {
+            return cell;
         }
+        if let Ok(ws) = crossterm::terminal::window_size()
+            && let Some(cell) = Self::try_from_winsize(ws.columns, ws.rows, ws.width, ws.height)
+        {
+            return cell;
+        }
+        Self::default()
     }
 
     /// 单个 `2 列 × 1 行` 表情允许占据的最大像素包围盒 `(2 * cell_w, cell_h)`
@@ -75,6 +89,114 @@ impl CellPixelSize {
         let (max_w, max_h) = self.max_emote_box();
         max_w.min(max_h)
     }
+}
+
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "riscv64",
+            target_arch = "loongarch64"
+        )
+    ),
+    target_os = "macos"
+))]
+fn detect_stdout_winsize() -> Option<CellPixelSize> {
+    use std::ffi::c_int;
+
+    #[repr(C)]
+    struct Winsize {
+        ws_row: u16,
+        ws_col: u16,
+        ws_xpixel: u16,
+        ws_ypixel: u16,
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "musl"))]
+    type IoctlReq = c_int;
+    #[cfg(not(all(target_os = "linux", target_env = "musl")))]
+    type IoctlReq = std::ffi::c_ulong;
+
+    #[cfg(target_os = "linux")]
+    const TIOCGWINSZ: IoctlReq = 0x5413;
+    #[cfg(target_os = "macos")]
+    const TIOCGWINSZ: IoctlReq = 0x4008_7468;
+
+    unsafe extern "C" {
+        fn ioctl(fd: c_int, request: IoctlReq, ...) -> c_int;
+    }
+
+    let mut ws = Winsize {
+        ws_row: 0,
+        ws_col: 0,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: `ws` 为合法可写 `winsize` 结构体，内核 `TIOCGWINSZ` 仅向其写入终端行列与像素尺寸。
+    let rc = unsafe { ioctl(1, TIOCGWINSZ, &mut ws) };
+    if rc == 0 {
+        CellPixelSize::try_from_winsize(ws.ws_col, ws.ws_row, ws.ws_xpixel, ws.ws_ypixel)
+    } else {
+        None
+    }
+}
+
+#[cfg(not(any(
+    all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "riscv64",
+            target_arch = "loongarch64"
+        )
+    ),
+    target_os = "macos"
+)))]
+fn detect_stdout_winsize() -> Option<CellPixelSize> {
+    None
+}
+
+/// 预乘 Alpha 后执行高质量重采样再反预乘，避免透明边缘 PNG 缩小后与 `[0,0,0,0]` 混色产生黑边晕环
+fn resize_rgba_premultiplied(src: &RgbaImage, tw: u32, th: u32) -> RgbaImage {
+    if src.width() == tw && src.height() == th {
+        return src.clone();
+    }
+    let mut premul = RgbaImage::new(src.width(), src.height());
+    for (dst_px, src_px) in premul.pixels_mut().zip(src.pixels()) {
+        let a = src_px[3] as u32;
+        if a == 0 {
+            *dst_px = image::Rgba([0, 0, 0, 0]);
+        } else if a == 255 {
+            *dst_px = *src_px;
+        } else {
+            let r = ((src_px[0] as u32 * a + 127) / 255) as u8;
+            let g = ((src_px[1] as u32 * a + 127) / 255) as u8;
+            let b = ((src_px[2] as u32 * a + 127) / 255) as u8;
+            *dst_px = image::Rgba([r, g, b, src_px[3]]);
+        }
+    }
+
+    let mut resized = image::imageops::resize(&premul, tw, th, FilterType::Lanczos3);
+    for px in resized.pixels_mut() {
+        let a = px[3] as u32;
+        if a == 0 {
+            px[0] = 0;
+            px[1] = 0;
+            px[2] = 0;
+        } else if a < 255 {
+            px[0] = ((px[0] as u32 * 255 + a / 2) / a).min(255) as u8;
+            px[1] = ((px[1] as u32 * 255 + a / 2) / a).min(255) as u8;
+            px[2] = ((px[2] as u32 * 255 + a / 2) / a).min(255) as u8;
+        }
+    }
+    resized
 }
 
 /// 等比计算缩放后目标像素尺寸，严格限制在 `(max_w, max_h)` 内（正方形图片结果严格等于 `min(max_w, max_h)`）
@@ -329,10 +451,20 @@ pub fn encode_sixel_raw(rgba: &RgbaImage) -> String {
     }
 
     let num_bands = h.div_ceil(6);
+    let last_non_empty_band = (0..num_bands).rev().find(|&band| {
+        let y0 = band * 6;
+        let y1 = (y0 + 6).min(h);
+        (y0..y1).any(|y| indexed[y * w..(y + 1) * w].iter().any(Option::is_some))
+    });
+    let Some(last_band) = last_non_empty_band else {
+        out.push_str("\x1b\\");
+        return out;
+    };
+
     let mut band_masks = vec![0u8; w];
     let mut band_colors: Vec<usize> = Vec::with_capacity(palette_rgb.len());
 
-    for band in 0..num_bands {
+    for band in 0..=last_band {
         let y0 = band * 6;
         let y1 = (y0 + 6).min(h);
 
@@ -369,7 +501,7 @@ pub fn encode_sixel_raw(rgba: &RgbaImage) -> String {
             }
         }
 
-        if band + 1 < num_bands {
+        if band < last_band {
             out.push('-');
         }
     }
@@ -388,11 +520,7 @@ pub fn encode_sixel_inline(png_bytes: &[u8], cell: CellPixelSize) -> Option<Stri
     }
     let (max_w, max_h) = cell.max_emote_box();
     let (tw, th) = fit_dimensions(src_w, src_h, max_w, max_h);
-    let rgba = if src_w == tw && src_h == th {
-        img.to_rgba8()
-    } else {
-        image::imageops::resize(&img.to_rgba8(), tw, th, FilterType::Lanczos3)
-    };
+    let rgba = resize_rgba_premultiplied(&img.to_rgba8(), tw, th);
     let sixel = encode_sixel_raw(&rgba);
     let mut inline = String::with_capacity(sixel.len() + 16);
     inline.push_str("\x1b[s");
@@ -433,11 +561,7 @@ fn prepare_png_for_direct_protocol(png_bytes: &[u8]) -> Option<Vec<u8>> {
         DIRECT_PNG_RESIZE_MAX_SIDE,
         DIRECT_PNG_RESIZE_MAX_SIDE,
     );
-    let resized = if src_w == tw && src_h == th {
-        img.to_rgba8()
-    } else {
-        image::imageops::resize(&img.to_rgba8(), tw, th, FilterType::Lanczos3)
-    };
+    let resized = resize_rgba_premultiplied(&img.to_rgba8(), tw, th);
     let mut buf = Cursor::new(Vec::new());
     image::DynamicImage::ImageRgba8(resized)
         .write_to(&mut buf, ImageFormat::Png)
@@ -609,5 +733,36 @@ pub(crate) mod tests {
         let b64 = &seq["\x1b]1337;File=inline=1;width=2;height=1:".len()..seq.len() - 1];
         let decoded = general_purpose::STANDARD.decode(b64).unwrap();
         assert!(decoded.starts_with(b"\x89PNG\r\n\x1a\n"));
+    }
+
+    #[test]
+    fn premultiplied_resize_avoids_black_halo_and_trims_trailing_empty_sixel_bands() {
+        // 构造纯黄中心 + 透明黑底 [0,0,0,0] 的图像（模拟 B 站小黄脸圆边）
+        let mut src = RgbaImage::from_pixel(64, 64, Rgba([0, 0, 0, 0]));
+        for y in 8..40 {
+            for x in 8..56 {
+                src.put_pixel(x, y, Rgba([255, 220, 40, 255]));
+            }
+        }
+        let resized = resize_rgba_premultiplied(&src, 20, 20);
+        // 所有保留的不透明像素（alpha >= 128）应保持亮黄色，绝不被透明黑 [0,0,0,0] 染黑
+        let mut saw_opaque = false;
+        for px in resized.pixels() {
+            if px[3] >= ALPHA_OPAQUE_THRESHOLD {
+                saw_opaque = true;
+                assert!(
+                    px[0] >= 220 && px[1] >= 180,
+                    "premultiplied resize produced dark fringe pixel: {:?}",
+                    px
+                );
+            }
+        }
+        assert!(saw_opaque);
+
+        // 下半部分完全透明时，不应输出尾部多余空 band `-`
+        let raw = encode_sixel_raw(&resized);
+        assert!(raw.starts_with("\x1bP0;1;0q\"1;1;20;20"));
+        assert!(!raw.ends_with("-\x1b\\"), "should not emit trailing empty band '-': {raw}");
+        assert!(KITTY_DELETE_ALL.ends_with(";\x1b\\"));
     }
 }

@@ -943,13 +943,10 @@ pub fn run_comment_tui(ctx: CommentTuiContext) -> Result<()> {
             let store = emote_renderer.store_handle();
             let notify_tx = tx.clone();
             std::thread::spawn(move || {
-                let mut fallback_loaded = false;
                 while let Ok((mut urls, unresolved)) = erx.recv() {
                     let mut changed = false;
-                    if !unresolved.is_empty() && !fallback_loaded {
-                        store.ensure_fallback_index_loaded();
-                        fallback_loaded = true;
-                        changed = true;
+                    if !unresolved.is_empty() && !store.is_fallback_loaded() {
+                        changed |= store.ensure_fallback_index_loaded();
                     }
                     for tok in &unresolved {
                         if let Some(u) = store.lookup_fallback_url(tok, false) {
@@ -957,8 +954,7 @@ pub fn run_comment_tui(ctx: CommentTuiContext) -> Result<()> {
                         }
                     }
                     if store.protocol().is_graphical() && !urls.is_empty() {
-                        store.prefetch_urls(urls.iter().map(String::as_str));
-                        changed = true;
+                        changed |= store.prefetch_urls(urls.iter().map(String::as_str));
                     }
                     if changed && notify_tx.send(TuiEvent::EmoteReady).is_err() {
                         break;
@@ -1097,6 +1093,9 @@ pub fn run_comment_tui(ctx: CommentTuiContext) -> Result<()> {
         if event::poll(Duration::from_millis(40)).map_err(BiliLiveError::Io)? {
             match event::read().map_err(BiliLiveError::Io)? {
                 Event::Resize(_, _) => {
+                    if emote_renderer.refresh_cell_size() {
+                        queue_threads_emotes(&state.threads);
+                    }
                     dirty = true;
                 }
                 Event::Key(KeyEvent {
@@ -1891,9 +1890,10 @@ fn render_tui_frame(state: &mut CommentTuiState, emote_renderer: &EmoteRenderer)
     let rows = (rows_u16 as usize).max(12);
     let use_color = color_enabled();
     let is_kitty = emote_renderer.is_kitty();
+    let use_sync = emote_renderer.is_graphical();
 
     let mut stdout = std::io::stdout();
-    if is_kitty {
+    if use_sync {
         write!(stdout, "{SYNC_OUTPUT_BEGIN}").ok();
     }
     queue!(stdout, Hide, MoveTo(0, 0)).map_err(BiliLiveError::Io)?;
@@ -2369,7 +2369,7 @@ fn render_tui_frame(state: &mut CommentTuiState, emote_renderer: &EmoteRenderer)
     if let Some((cx, cy)) = cursor_pos {
         queue!(stdout, MoveTo(cx, cy), Show).map_err(BiliLiveError::Io)?;
     }
-    if is_kitty {
+    if use_sync {
         write!(stdout, "{SYNC_OUTPUT_END}").ok();
     }
     stdout.flush().map_err(BiliLiveError::Io)?;
@@ -2558,7 +2558,7 @@ fn render_node_lines_with_emotes(
                 Vec::new()
             } else {
                 let emotes = r.emote_map();
-                emote_renderer.wrap_and_render(
+                emote_renderer.wrap_and_render_memory_only(
                     &clean,
                     &emotes,
                     body_w,
@@ -2654,7 +2654,7 @@ fn render_node_lines_with_emotes(
                 Vec::new()
             } else {
                 let emotes = sr.emote_map();
-                emote_renderer.wrap_and_render(
+                emote_renderer.wrap_and_render_memory_only(
                     &clean,
                     &emotes,
                     sub_w,
@@ -3305,6 +3305,7 @@ mod tests {
         ));
         let url = "https://example.com/doge.png";
         store.seed_raw_png(url, &make_test_png(32, 32));
+        store.prefetch_urls([url]);
         let renderer = EmoteRenderer::with_store(store);
 
         let mut reply = make_reply(300, 10, "Alice", "好耶[doge]冲呀", 0);

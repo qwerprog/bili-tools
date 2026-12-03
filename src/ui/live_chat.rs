@@ -5,10 +5,10 @@ use crate::error::{BiliLiveError, Result};
 use crate::live::ws::{InteractKind, LiveEvent, now_hhmmss, spawn_live_ws_listener};
 use crate::ui::components::{slice_input_window, truncate_ansi_to_width, wrap_to_width};
 use crate::ui::emote::{
-    EmoteRenderer, KITTY_DELETE_ALL, ResolvedSegment, SIXEL_LINE_RESERVE, SYNC_OUTPUT_BEGIN,
-    SYNC_OUTPUT_END, render_segments_line, wrap_resolved_segments,
+    EmoteRenderer, KITTY_DELETE_ALL, ResolvedSegment, SYNC_OUTPUT_BEGIN, SYNC_OUTPUT_END,
+    render_segments_line, segments_display_width, wrap_resolved_segments,
 };
-use crate::ui::theme::{BILI_CYAN, BILI_PINK, color_enabled};
+use crate::ui::theme::{BILI_CYAN, BILI_PINK, color_enabled, terminal_width};
 use crate::utils::string::{display_width, pad_to_width, truncate_to_width};
 use crossterm::cursor::{Hide, MoveTo, Show};
 use crossterm::event::{
@@ -954,10 +954,69 @@ fn format_reply_tag(reply_mid: Option<i64>, reply_uname: Option<&str>, text: &st
     }
 }
 
+fn render_follow_body_lines<F>(
+    prefix: (&str, &str),
+    resolved: &[ResolvedSegment],
+    raw_text: &str,
+    max_width: usize,
+    use_color: bool,
+    is_graphical: bool,
+    mut style_text: F,
+) -> String
+where
+    F: FnMut(&str) -> String,
+{
+    let (prefix_plain, prefix_styled) = prefix;
+    let max_width = max_width.max(16);
+    let prefix_w = display_width(prefix_plain);
+    let body_w = segments_display_width(resolved);
+    let has_ctrl_break = raw_text.contains(['\n', '\r', '\t']);
+
+    if !has_ctrl_break && (!is_graphical || prefix_w + body_w <= max_width) {
+        return render_segments_line(resolved, use_color, false, &mut style_text)
+            .into_scrolling_line(prefix_styled);
+    }
+
+    let mut out_lines: Vec<String> = Vec::new();
+    if prefix_w + 6 <= max_width {
+        let body_avail = (max_width - prefix_w).max(2);
+        let cont_indent = " ".repeat(prefix_w.min(max_width / 2));
+        for (idx, seg_line) in wrap_resolved_segments(resolved, body_avail)
+            .iter()
+            .enumerate()
+        {
+            let rendered = render_segments_line(seg_line, use_color, false, &mut style_text);
+            let pfx = if idx == 0 {
+                prefix_styled
+            } else {
+                cont_indent.as_str()
+            };
+            out_lines.push(rendered.into_scrolling_line(pfx));
+        }
+    } else {
+        out_lines.push(prefix_styled.trim_end().to_string());
+        let body_avail = max_width.saturating_sub(4).max(2);
+        for seg_line in wrap_resolved_segments(resolved, body_avail) {
+            let rendered = render_segments_line(&seg_line, use_color, false, &mut style_text);
+            out_lines.push(rendered.into_scrolling_line("    "));
+        }
+    }
+    out_lines.join("\n")
+}
+
 fn format_follow_line_with_emotes(
     ev: &LiveEvent,
     use_color: bool,
     emote_renderer: &EmoteRenderer,
+) -> Option<String> {
+    format_follow_line_with_emotes_width(ev, use_color, emote_renderer, terminal_width())
+}
+
+fn format_follow_line_with_emotes_width(
+    ev: &LiveEvent,
+    use_color: bool,
+    emote_renderer: &EmoteRenderer,
+    max_width: usize,
 ) -> Option<String> {
     match ev {
         LiveEvent::Danmaku {
@@ -975,25 +1034,22 @@ fn format_follow_line_with_emotes(
         } => {
             let badge = build_plain_badge(*guard_level, *is_admin, medal.as_ref());
             let reply_tag = format_reply_tag(*reply_mid, reply_uname.as_deref(), text);
-            let rendered_body = emote_renderer.render_inline_line(
-                text,
-                emotes,
-                sticker_url.as_deref(),
-                use_color,
-                |s| s.to_string(),
-            );
-            let reserve = if rendered_body.has_sixel {
-                SIXEL_LINE_RESERVE
+            let reply_plain = reply_tag
+                .as_deref()
+                .map(|t| format!("{t} "))
+                .unwrap_or_default();
+            let prefix_plain = if badge.is_empty() {
+                format!("  {time} {uname}: {reply_plain}")
             } else {
-                ""
+                format!("  {time} {badge} {uname}: {reply_plain}")
             };
-            if use_color {
+            let prefix_styled = if use_color {
                 let reply_part = reply_tag
                     .as_deref()
                     .map(|t| format!("{} ", t.with(BILI_CYAN)))
                     .unwrap_or_default();
-                Some(format!(
-                    "{reserve}  {} {}{} {reply_part}{}",
+                format!(
+                    "  {} {}{} {reply_part}",
                     time.as_str().dark_grey(),
                     if badge.is_empty() {
                         String::new()
@@ -1001,25 +1057,25 @@ fn format_follow_line_with_emotes(
                         format!("{} ", badge.with(BILI_CYAN))
                     },
                     format!("{uname}:").bold(),
-                    rendered_body.text
-                ))
+                )
             } else {
-                let reply_part = reply_tag
-                    .as_deref()
-                    .map(|t| format!("{t} "))
-                    .unwrap_or_default();
-                if badge.is_empty() {
-                    Some(format!(
-                        "{reserve}  {time} {uname}: {reply_part}{}",
-                        rendered_body.text
-                    ))
-                } else {
-                    Some(format!(
-                        "{reserve}  {time} {badge} {uname}: {reply_part}{}",
-                        rendered_body.text
-                    ))
-                }
-            }
+                prefix_plain.clone()
+            };
+            let resolved = emote_renderer.resolve_live_danmaku_segments(
+                text,
+                emotes,
+                sticker_url.as_deref(),
+                false,
+            );
+            Some(render_follow_body_lines(
+                (&prefix_plain, &prefix_styled),
+                &resolved,
+                text,
+                max_width,
+                use_color,
+                emote_renderer.is_graphical(),
+                |s| s.to_string(),
+            ))
         }
         LiveEvent::SuperChat {
             time,
@@ -1028,34 +1084,34 @@ fn format_follow_line_with_emotes(
             text,
             ..
         } => {
+            let prefix_plain = format!("  {time} [SC ¥{price}] {uname}: ");
+            let prefix_styled = if use_color {
+                format!(
+                    "  {} {} {} ",
+                    time.as_str().dark_grey(),
+                    format!("[SC ¥{price}]").with(BILI_PINK).bold(),
+                    format!("{uname}:").yellow().bold(),
+                )
+            } else {
+                prefix_plain.clone()
+            };
             let empty = HashMap::new();
-            let rendered_body =
-                emote_renderer.render_inline_line(text, &empty, None, use_color, |s| {
+            let resolved = emote_renderer.resolve_segments(text, &empty, false);
+            Some(render_follow_body_lines(
+                (&prefix_plain, &prefix_styled),
+                &resolved,
+                text,
+                max_width,
+                use_color,
+                emote_renderer.is_graphical(),
+                |s| {
                     if use_color {
                         s.yellow().to_string()
                     } else {
                         s.to_string()
                     }
-                });
-            let reserve = if rendered_body.has_sixel {
-                SIXEL_LINE_RESERVE
-            } else {
-                ""
-            };
-            if use_color {
-                Some(format!(
-                    "{reserve}  {} {} {} {}",
-                    time.as_str().dark_grey(),
-                    format!("[SC ¥{price}]").with(BILI_PINK).bold(),
-                    format!("{uname}:").yellow().bold(),
-                    rendered_body.text
-                ))
-            } else {
-                Some(format!(
-                    "{reserve}  {time} [SC ¥{price}] {uname}: {}",
-                    rendered_body.text
-                ))
-            }
+                },
+            ))
         }
         LiveEvent::Gift {
             time,
@@ -1151,13 +1207,10 @@ pub fn run_live_chat_tui(
             let store = emote_renderer.store_handle();
             let notify_tx = ui_tx.clone();
             std::thread::spawn(move || {
-                let mut fallback_loaded = false;
                 while let Ok((mut urls, unresolved)) = rx.recv() {
                     let mut changed = false;
-                    if !unresolved.is_empty() && !fallback_loaded {
-                        store.ensure_fallback_index_loaded();
-                        fallback_loaded = true;
-                        changed = true;
+                    if !unresolved.is_empty() && !store.is_fallback_loaded() {
+                        changed |= store.ensure_fallback_index_loaded();
                     }
                     for tok in &unresolved {
                         if let Some(u) = store.lookup_fallback_url(tok, false) {
@@ -1165,8 +1218,7 @@ pub fn run_live_chat_tui(
                         }
                     }
                     if store.protocol().is_graphical() && !urls.is_empty() {
-                        store.prefetch_urls(urls.iter().map(String::as_str));
-                        changed = true;
+                        changed |= store.prefetch_urls(urls.iter().map(String::as_str));
                     }
                     if changed && notify_tx.send(UiMsg::EmoteReady).is_err() {
                         break;
@@ -1227,8 +1279,18 @@ pub fn run_live_chat_tui(
 
     let mut next_feed_id: u64 = 1;
     let mut feed: VecDeque<FeedItem> = VecDeque::with_capacity(MAX_CHAT_ITEMS);
+    let mut init_urls: Vec<String> = Vec::new();
+    let mut init_unresolved: Vec<String> = Vec::new();
     for item in ctx.history_items {
-        queue_emote_prefetch(&item.text, &item.emotes, item.sticker_url.as_deref());
+        if emote_req_tx.is_some() {
+            let (u, unres) = emote_renderer.inspect_uncached_for_tui(
+                &item.text,
+                &item.emotes,
+                item.sticker_url.as_deref(),
+            );
+            init_urls.extend(u);
+            init_unresolved.extend(unres);
+        }
         mention_dir.record(
             item.uid,
             &item.uname,
@@ -1258,6 +1320,11 @@ pub fn run_live_chat_tui(
                 sticker_url: item.sticker_url,
             },
         });
+    }
+    if let Some(ref tx) = emote_req_tx
+        && (!init_urls.is_empty() || !init_unresolved.is_empty())
+    {
+        let _ = tx.send((init_urls, init_unresolved));
     }
     let init_id = next_feed_id;
     next_feed_id += 1;
@@ -1644,6 +1711,41 @@ pub fn run_live_chat_tui(
         if event::poll(Duration::from_millis(40)).map_err(BiliLiveError::Io)? {
             match event::read().map_err(BiliLiveError::Io)? {
                 Event::Resize(_, _) => {
+                    if emote_renderer.refresh_cell_size()
+                        && let Some(ref tx) = emote_req_tx
+                    {
+                        let mut re_urls = Vec::new();
+                        let mut re_unres = Vec::new();
+                        let empty = HashMap::new();
+                        for item in &feed {
+                            match &item.kind {
+                                FeedItemKind::Danmaku {
+                                    text,
+                                    emotes,
+                                    sticker_url,
+                                    ..
+                                } => {
+                                    let (u, r) = emote_renderer.inspect_uncached_for_tui(
+                                        text,
+                                        emotes,
+                                        sticker_url.as_deref(),
+                                    );
+                                    re_urls.extend(u);
+                                    re_unres.extend(r);
+                                }
+                                FeedItemKind::SuperChat { text, .. } => {
+                                    let (u, r) =
+                                        emote_renderer.inspect_uncached_for_tui(text, &empty, None);
+                                    re_urls.extend(u);
+                                    re_unres.extend(r);
+                                }
+                                _ => {}
+                            }
+                        }
+                        if !re_urls.is_empty() || !re_unres.is_empty() {
+                            let _ = tx.send((re_urls, re_unres));
+                        }
+                    }
                     dirty = true;
                 }
                 Event::Key(KeyEvent {
@@ -2533,9 +2635,10 @@ fn render_tui_frame(state: RenderState<'_>) -> Result<()> {
     let rows = (rows_u16 as usize).max(10);
     let use_color = color_enabled();
     let is_kitty = state.emote_renderer.is_kitty();
+    let use_sync = state.emote_renderer.is_graphical();
 
     let mut stdout = std::io::stdout();
-    if is_kitty {
+    if use_sync {
         write!(stdout, "{SYNC_OUTPUT_BEGIN}").ok();
     }
     queue!(stdout, Hide, MoveTo(0, 0)).map_err(BiliLiveError::Io)?;
@@ -2942,7 +3045,7 @@ fn render_tui_frame(state: RenderState<'_>) -> Result<()> {
         let cursor_x = (3 + display_width(prompt_str) + cursor_col_offset) as u16;
         queue!(stdout, MoveTo(cursor_x, input_row_y), Show).map_err(BiliLiveError::Io)?;
     }
-    if is_kitty {
+    if use_sync {
         write!(stdout, "{SYNC_OUTPUT_END}").ok();
     }
     stdout.flush().map_err(BiliLiveError::Io)?;
@@ -3255,11 +3358,10 @@ fn render_feed_item_lines_with_emotes(
                 }
             };
 
-            let resolved = emote_renderer.resolve_live_danmaku_segments(
+            let resolved = emote_renderer.resolve_live_danmaku_segments_memory_only(
                 text,
                 emotes,
                 sticker_url.as_deref(),
-                false,
             );
 
             if inline_mode {
@@ -3306,7 +3408,7 @@ fn render_feed_item_lines_with_emotes(
             let prefix = format!("{} 💎 [SC ¥{price}] {uname}: ", item.time);
             let empty_emotes = HashMap::new();
             let mut segs = vec![ResolvedSegment::Text(prefix)];
-            segs.extend(emote_renderer.resolve_segments(text, &empty_emotes, false));
+            segs.extend(emote_renderer.resolve_segments_memory_only(text, &empty_emotes));
             for seg_line in wrap_resolved_segments(&segs, max_width) {
                 let rendered = render_segments_line(&seg_line, use_color, false, |s| {
                     if use_color {
@@ -4443,7 +4545,7 @@ mod tests {
     fn live_chat_and_follow_render_inline_emotes_with_sixel_reserve_and_width_bounds() {
         use crate::ui::components::display_width_ansi;
         use crate::ui::emote::encode::tests::make_test_png;
-        use crate::ui::emote::{CellPixelSize, EmoteProtocol, EmoteStore};
+        use crate::ui::emote::{CellPixelSize, EmoteProtocol, EmoteStore, SIXEL_LINE_RESERVE};
 
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(EmoteStore::new(
@@ -4459,6 +4561,11 @@ mod tests {
         let sticker_url = "https://example.com/zan.png";
         store.seed_raw_png(doge_url, &make_test_png(32, 32));
         store.seed_raw_png(sticker_url, &make_test_png(48, 48));
+        store.seed_fallback_index(HashMap::from([(
+            "[doge]".to_string(),
+            doge_url.to_string(),
+        )]));
+        assert!(store.prefetch_urls([doge_url, sticker_url]));
         let sixel_renderer = EmoteRenderer::with_store(store);
 
         let emotes = HashMap::from([("[doge]".to_string(), doge_url.to_string())]);
@@ -4512,13 +4619,62 @@ mod tests {
             dmid: None,
             reply_mid: None,
             reply_uname: None,
-            emotes,
+            emotes: emotes.clone(),
             sticker_url: None,
         };
-        let follow_sixel = format_follow_line_with_emotes(&ev, false, &sixel_renderer).unwrap();
+        let follow_sixel =
+            format_follow_line_with_emotes_width(&ev, false, &sixel_renderer, 80).unwrap();
         assert!(follow_sixel.starts_with(SIXEL_LINE_RESERVE));
         assert!(follow_sixel.contains("哈哈\x1b[s\x1bP0;1;0q"));
         assert!(follow_sixel.ends_with("\x1b\\\x1b[u\x1b[2C"));
+
+        // 窄终端下 -f 模式必须按显示宽度折行，且每条含 Sixel 的物理行都各自带 \n\x1b[1A 预留、不超出宽度
+        let long_ev = LiveEvent::Danmaku {
+            time: "12:00:00".to_string(),
+            uid: 1001,
+            uname: "小明".to_string(),
+            text: "太强了[doge]真好玩[doge]大家快来看".to_string(),
+            medal: None,
+            guard_level: 0,
+            is_admin: false,
+            color_rgb: 0xFFFFFF,
+            is_self: false,
+            dmid: None,
+            reply_mid: None,
+            reply_uname: None,
+            emotes,
+            sticker_url: None,
+        };
+        let wrapped_follow =
+            format_follow_line_with_emotes_width(&long_ev, false, &sixel_renderer, 28).unwrap();
+        let phys_lines: Vec<&str> = wrapped_follow.split('\n').collect();
+        // 每条包含 Sixel 的行前都有独立的 SIXEL_LINE_RESERVE
+        let sixel_phys_count = wrapped_follow.matches("\x1b[1A").count();
+        assert!(
+            sixel_phys_count >= 2,
+            "expected >=2 wrapped sixel lines with own reserve: {wrapped_follow:?}"
+        );
+        for line in phys_lines {
+            let clean = line.strip_prefix("\x1b[1A").unwrap_or(line);
+            assert!(
+                display_width_ansi(clean) <= 28,
+                "follow wrapped sixel line exceeded width 28: w={}, line={clean:?}",
+                display_width_ansi(clean)
+            );
+        }
+
+        // 多行 CRLF SuperChat 中第 2 行含 Sixel 也必须独立前置 \n\x1b[1A，且不得保留原始 \r
+        let sc_ev = LiveEvent::SuperChat {
+            time: "12:00:00".to_string(),
+            uid: 1001,
+            uname: "老板".to_string(),
+            price: 30,
+            text: "第一行纯文字\r\n第二行[doge]".to_string(),
+        };
+        let sc_out =
+            format_follow_line_with_emotes_width(&sc_ev, false, &sixel_renderer, 80).unwrap();
+        assert!(!sc_out.contains('\r'));
+        assert!(sc_out.contains(&format!("\n{SIXEL_LINE_RESERVE}")));
 
         // 禁用渲染器（管道/Plain）绝不输出任何转义字符
         let follow_plain =

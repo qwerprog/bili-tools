@@ -1,6 +1,6 @@
 use crate::ui::emote::{
-    EmoteRenderer, SIXEL_LINE_RESERVE, render_segments_line, truncate_resolved_segments,
-    wrap_resolved_segments,
+    EmoteRenderer, SIXEL_LINE_RESERVE, render_segments_line, sanitize_single_line_text,
+    segments_display_width, truncate_resolved_segments, wrap_resolved_segments,
 };
 use crate::ui::theme::{
     BILI_CYAN, BILI_PINK, color_enabled, muted, paint, paint_bold, terminal_width,
@@ -22,6 +22,10 @@ pub fn wrap_to_width(s: &str, max_width: usize) -> Vec<String> {
         let mut current = String::new();
         let mut w = 0usize;
         for ch in raw_line.chars() {
+            if ch == '\r' {
+                continue;
+            }
+            let ch = if ch == '\t' { ' ' } else { ch };
             let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
             if w + cw > max_width && !current.is_empty() {
                 lines.push(current);
@@ -183,30 +187,46 @@ fn match_inline_sixel_unit(s: &str, start: usize) -> Option<(usize, usize)> {
     Some((i + 1, cols))
 }
 
+fn st_body_end(bytes: &[u8], body_start: usize, seq_end: usize) -> usize {
+    if seq_end >= body_start + 2 && bytes[seq_end - 2] == 0x1b && bytes[seq_end - 1] == b'\\' {
+        seq_end - 2
+    } else {
+        seq_end
+    }
+}
+
+fn kitty_has_more_chunks(apc_body: &str) -> bool {
+    let Some(rest) = apc_body.strip_prefix('G') else {
+        return false;
+    };
+    let header = rest.split(';').next().unwrap_or("");
+    header.split(',').any(|part| part == "m=1")
+}
+
 /// 识别并消费一个完整（可能多分块）的 Kitty Graphics 内联图形单元，返回 `(结束字节位置, 占据列宽)`
 fn match_inline_kitty_unit(s: &str, start: usize) -> Option<(usize, usize)> {
     let bytes = s.as_bytes();
     if bytes.get(start) != Some(&0x1b) || bytes.get(start + 1) != Some(&b'_') {
         return None;
     }
-    let first_end = skip_st_terminated(bytes, start + 2);
-    let body_end = first_end
-        .saturating_sub(2)
-        .max(start + 2)
-        .min(bytes.len());
-    let cols = parse_kitty_display_cols(&s[start + 2..body_end]);
+    let body_start = start + 2;
+    let first_end = skip_st_terminated(bytes, body_start);
+    let body_end = st_body_end(bytes, body_start, first_end);
+    let first_body = &s[body_start..body_end];
+    let cols = parse_kitty_display_cols(first_body);
     let mut end = first_end;
-    // 若首块含 `m=1`，连续消费后续分块直至末块（`m=0`）
-    if s[start + 2..body_end].contains("m=1") {
+    // 若首块控制头含 `m=1`，连续消费后续分块直至末块（`m=0`）
+    if kitty_has_more_chunks(first_body) {
         while end + 2 < bytes.len() && bytes[end] == 0x1b && bytes[end + 1] == b'_' {
-            let next_end = skip_st_terminated(bytes, end + 2);
-            let next_body_end = next_end.saturating_sub(2).max(end + 2).min(bytes.len());
-            let body = &s[end + 2..next_body_end];
+            let next_start = end + 2;
+            let next_end = skip_st_terminated(bytes, next_start);
+            let next_body_end = st_body_end(bytes, next_start, next_end);
+            let body = &s[next_start..next_body_end];
             if !body.starts_with('G') {
                 break;
             }
             end = next_end;
-            if !body.contains("m=1") {
+            if !kitty_has_more_chunks(body) {
                 break;
             }
         }
@@ -261,24 +281,27 @@ pub fn display_width_ansi(s: &str) -> usize {
                     continue;
                 }
                 Some(&b'_') => {
-                    let end = skip_st_terminated(bytes, i + 2);
-                    let body_end = end.saturating_sub(2).max(i + 2).min(bytes.len());
-                    width += parse_kitty_display_cols(&s[i + 2..body_end]);
+                    let body_start = i + 2;
+                    let end = skip_st_terminated(bytes, body_start);
+                    let body_end = st_body_end(bytes, body_start, end);
+                    width += parse_kitty_display_cols(&s[body_start..body_end]);
                     i = end;
                     continue;
                 }
                 Some(&b']') => {
-                    let end = skip_osc_terminated(bytes, i + 2);
-                    let body_end = if end >= 2 && bytes[end - 2] == 0x1b && bytes[end - 1] == b'\\'
+                    let body_start = i + 2;
+                    let end = skip_osc_terminated(bytes, body_start);
+                    let body_end = if end >= body_start + 2
+                        && bytes[end - 2] == 0x1b
+                        && bytes[end - 1] == b'\\'
                     {
                         end - 2
-                    } else if end >= 1 && bytes[end - 1] == 0x07 {
+                    } else if end > body_start && bytes[end - 1] == 0x07 {
                         end - 1
                     } else {
                         end
                     };
-                    let body_end = body_end.max(i + 2).min(bytes.len());
-                    width += parse_iterm2_display_cols(&s[i + 2..body_end]);
+                    width += parse_iterm2_display_cols(&s[body_start..body_end]);
                     i = end;
                     continue;
                 }
@@ -353,17 +376,19 @@ pub fn truncate_ansi_to_width(s: &str, max_width: usize) -> String {
                     continue;
                 }
                 Some(&b']') => {
-                    let end = skip_osc_terminated(bytes, i + 2);
-                    let body_end = if end >= 2 && bytes[end - 2] == 0x1b && bytes[end - 1] == b'\\'
+                    let body_start = i + 2;
+                    let end = skip_osc_terminated(bytes, body_start);
+                    let body_end = if end >= body_start + 2
+                        && bytes[end - 2] == 0x1b
+                        && bytes[end - 1] == b'\\'
                     {
                         end - 2
-                    } else if end >= 1 && bytes[end - 1] == 0x07 {
+                    } else if end > body_start && bytes[end - 1] == 0x07 {
                         end - 1
                     } else {
                         end
                     };
-                    let body_end = body_end.max(i + 2).min(bytes.len());
-                    let cols = parse_iterm2_display_cols(&s[i + 2..body_end]);
+                    let cols = parse_iterm2_display_cols(&s[body_start..body_end]);
                     if cols > 0 && used + cols > target {
                         break;
                     }
@@ -500,16 +525,17 @@ impl Cell {
         enable_color: bool,
         renderer: Option<&EmoteRenderer>,
     ) -> (String, bool) {
+        let single_line = sanitize_single_line_text(&self.text);
         if let Some(r) = renderer
             && r.is_active()
             && (self.emotes.is_some()
                 || self.sticker_url.is_some()
-                || self.text.contains('['))
+                || single_line.contains('['))
         {
             let empty_map = HashMap::new();
             let map = self.emotes.as_ref().unwrap_or(&empty_map);
             let resolved = r.resolve_live_danmaku_segments(
-                &self.text,
+                &single_line,
                 map,
                 self.sticker_url.as_deref(),
                 false,
@@ -526,7 +552,7 @@ impl Cell {
             return (formatted, rendered.has_sixel);
         }
 
-        let truncated = truncate_to_width(&self.text, width);
+        let truncated = truncate_to_width(&single_line, width);
         let w = display_width(&truncated);
         let pad = width.saturating_sub(w);
         let styled = style_cell_slice(&truncated, self.color, self.bold, enable_color);
@@ -588,10 +614,38 @@ impl InfoCard {
             .unwrap_or(6)
             .max(4);
 
+        let empty_map = HashMap::new();
         let max_val_width = self
             .rows
             .iter()
-            .map(|(_, v)| display_width(&v.text))
+            .map(|(_, v)| {
+                if let Some(r) = renderer
+                    && r.is_active()
+                    && (v.emotes.is_some() || v.sticker_url.is_some() || v.text.contains('['))
+                {
+                    let map = v.emotes.as_ref().unwrap_or(&empty_map);
+                    v.text
+                        .split('\n')
+                        .map(|line| {
+                            let clean = line.trim_end_matches('\r');
+                            let resolved = r.resolve_live_danmaku_segments(
+                                clean,
+                                map,
+                                v.sticker_url.as_deref(),
+                                false,
+                            );
+                            segments_display_width(&resolved)
+                        })
+                        .max()
+                        .unwrap_or(0)
+                } else {
+                    v.text
+                        .split('\n')
+                        .map(|line| display_width(line.trim_end_matches('\r')))
+                        .max()
+                        .unwrap_or(0)
+                }
+            })
             .max()
             .unwrap_or(16);
 
@@ -1127,5 +1181,48 @@ mod tests {
             "InfoCard with Sixel border width mismatch: widths={widths:?}\n{rendered}"
         );
         assert!(rendered.contains(SIXEL_LINE_RESERVE));
+
+        // 含 CRLF 的表格单元格与 InfoCard 均不得泄漏原始 \r 或破坏单行/边框对齐
+        let crlf_cell = Cell::plain("第一行\r\n[doge]\t尾").with_emotes(
+            HashMap::from([("[doge]".to_string(), url.to_string())]),
+        );
+        let (crlf_padded, crlf_sixel) =
+            crlf_cell.render_padded_with_emotes(20, Align::Left, false, Some(&renderer));
+        assert!(crlf_sixel);
+        assert!(!crlf_padded.contains('\r') && !crlf_padded.contains('\n'));
+        assert_eq!(display_width_ansi(&crlf_padded), 20);
+
+        let crlf_card = InfoCard::new("💬 根评论详情")
+            .add_plain_row("作者", "测试用户")
+            .add_row(
+                "内容",
+                Cell::plain("第一行[doge]\r\n第二行[doge]")
+                    .with_emotes(HashMap::from([("[doge]".to_string(), url.to_string())])),
+            );
+        let crlf_rendered = crlf_card.render_with_emotes(80, false, Some(&renderer));
+        assert!(!crlf_rendered.contains('\r'));
+        let crlf_norm = crlf_rendered.replace(SIXEL_LINE_RESERVE, "");
+        let crlf_widths: Vec<usize> = crlf_norm.lines().map(display_width_ansi).collect();
+        assert!(
+            crlf_widths.windows(2).all(|w| w[0] == w[1]),
+            "CRLF InfoCard border mismatch: widths={crlf_widths:?}\n{crlf_rendered}"
+        );
+    }
+
+    #[test]
+    fn unterminated_multibyte_utf8_escape_sequences_never_panic() {
+        for malformed in [
+            "\x1b_G测试",
+            "前\x1b_Ga=T,c=2,m=1;中文",
+            "\x1bP0;1;0q中文",
+            "\x1b]1337;File=inline=1:中文",
+            "\x1b]",
+            "\x1b_",
+            "\x1b[38",
+        ] {
+            let _ = display_width_ansi(malformed);
+            let _ = truncate_ansi_to_width(malformed, 4);
+            let _ = apply_selection_bg(malformed, 8, "\x1b[48;2;46;52;68m");
+        }
     }
 }
