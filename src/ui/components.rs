@@ -1,8 +1,13 @@
+use crate::ui::emote::{
+    EmoteRenderer, SIXEL_LINE_RESERVE, render_segments_line, truncate_resolved_segments,
+    wrap_resolved_segments,
+};
 use crate::ui::theme::{
     BILI_CYAN, BILI_PINK, color_enabled, muted, paint, paint_bold, terminal_width,
 };
 use crate::utils::string::{display_width, truncate_to_width};
 use crossterm::style::Color;
+use std::collections::HashMap;
 use unicode_width::UnicodeWidthChar;
 
 /// 按终端显示列宽对长文本自动换行（保留原有换行并确保每行不超过 max_width）
@@ -76,23 +81,209 @@ pub fn slice_input_window(chars: &[char], cursor_idx: usize, max_cols: usize) ->
     (out, cursor_col)
 }
 
-/// 计算含 ANSI CSI 转义序列文本的可见终端列宽
+fn skip_st_terminated(bytes: &[u8], start: usize) -> usize {
+    let mut i = start;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b && bytes.get(i + 1) == Some(&b'\\') {
+            return i + 2;
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+fn skip_osc_terminated(bytes: &[u8], start: usize) -> usize {
+    let mut i = start;
+    while i < bytes.len() {
+        if bytes[i] == 0x07 {
+            return i + 1;
+        }
+        if bytes[i] == 0x1b && bytes.get(i + 1) == Some(&b'\\') {
+            return i + 2;
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+fn parse_kitty_display_cols(apc_body: &str) -> usize {
+    let Some(rest) = apc_body.strip_prefix('G') else {
+        return 0;
+    };
+    let header = rest.split(';').next().unwrap_or("");
+    let mut is_transmit = false;
+    let mut no_cursor_move = false;
+    let mut cols: Option<usize> = None;
+    for part in header.split(',') {
+        if let Some((k, v)) = part.split_once('=') {
+            match k {
+                "a" if v == "T" || v == "p" => is_transmit = true,
+                "C" if v == "1" => no_cursor_move = true,
+                "c" => cols = v.parse::<usize>().ok(),
+                _ => {}
+            }
+        }
+    }
+    if is_transmit && !no_cursor_move {
+        cols.unwrap_or(0)
+    } else {
+        0
+    }
+}
+
+fn parse_iterm2_display_cols(osc_body: &str) -> usize {
+    let Some(rest) = osc_body.strip_prefix("1337;File=") else {
+        return 0;
+    };
+    let header = rest.split(':').next().unwrap_or("");
+    let mut inline = false;
+    let mut width: Option<usize> = None;
+    for part in header.split(';') {
+        if let Some((k, v)) = part.split_once('=') {
+            match k {
+                "inline" if v == "1" => inline = true,
+                "width" => width = v.parse::<usize>().ok(),
+                _ => {}
+            }
+        }
+    }
+    if inline { width.unwrap_or(0) } else { 0 }
+}
+
+/// 识别并消费一个完整的内联 Sixel 图形单元（`\x1b[s ... \x1bP ... \x1b\\ \x1b[u\x1b[<n>C`），
+/// 返回 `(结束字节位置, 占据列宽)`
+fn match_inline_sixel_unit(s: &str, start: usize) -> Option<(usize, usize)> {
+    let rest = s.get(start..)?;
+    if !rest.starts_with("\x1b[s") {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut i = start + 3;
+    // 允许可选的 `\x1b[s  \x1b[u` 背景空格占位前缀
+    if let Some(after_bg) = s.get(i..).and_then(|r| r.strip_prefix("  \x1b[u")) {
+        let _ = after_bg;
+        i += 5;
+    }
+    if bytes.get(i) != Some(&0x1b) || bytes.get(i + 1) != Some(&b'P') {
+        return None;
+    }
+    i = skip_st_terminated(bytes, i + 2);
+    if !s.get(i..)?.starts_with("\x1b[u\x1b[") {
+        return None;
+    }
+    i += 5; // "\x1b[u\x1b["
+    let num_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if bytes.get(i) != Some(&b'C') {
+        return None;
+    }
+    let cols = s[num_start..i].parse::<usize>().ok().unwrap_or(1);
+    Some((i + 1, cols))
+}
+
+/// 识别并消费一个完整（可能多分块）的 Kitty Graphics 内联图形单元，返回 `(结束字节位置, 占据列宽)`
+fn match_inline_kitty_unit(s: &str, start: usize) -> Option<(usize, usize)> {
+    let bytes = s.as_bytes();
+    if bytes.get(start) != Some(&0x1b) || bytes.get(start + 1) != Some(&b'_') {
+        return None;
+    }
+    let first_end = skip_st_terminated(bytes, start + 2);
+    let body_end = first_end
+        .saturating_sub(2)
+        .max(start + 2)
+        .min(bytes.len());
+    let cols = parse_kitty_display_cols(&s[start + 2..body_end]);
+    let mut end = first_end;
+    // 若首块含 `m=1`，连续消费后续分块直至末块（`m=0`）
+    if s[start + 2..body_end].contains("m=1") {
+        while end + 2 < bytes.len() && bytes[end] == 0x1b && bytes[end + 1] == b'_' {
+            let next_end = skip_st_terminated(bytes, end + 2);
+            let next_body_end = next_end.saturating_sub(2).max(end + 2).min(bytes.len());
+            let body = &s[end + 2..next_body_end];
+            if !body.starts_with('G') {
+                break;
+            }
+            end = next_end;
+            if !body.contains("m=1") {
+                break;
+            }
+        }
+    }
+    Some((end, cols))
+}
+
+/// 计算含 ANSI CSI / Sixel (DCS) / Kitty (APC) / iTerm2 (OSC 1337) 转义序列文本的可见终端列宽
 pub fn display_width_ansi(s: &str) -> usize {
     let bytes = s.as_bytes();
     let mut i = 0usize;
     let mut width = 0usize;
+    let mut saved_width: Option<usize> = None;
 
     while i < bytes.len() {
-        if bytes[i] == 0x1b && bytes.get(i + 1) == Some(&b'[') {
-            i += 2;
-            while i < bytes.len() {
-                let b = bytes[i];
-                i += 1;
-                if (0x40..=0x7E).contains(&b) {
-                    break;
+        if bytes[i] == 0x1b {
+            match bytes.get(i + 1) {
+                Some(&b'[') => {
+                    let param_start = i + 2;
+                    i += 2;
+                    let mut final_byte = 0u8;
+                    while i < bytes.len() {
+                        let b = bytes[i];
+                        i += 1;
+                        if (0x40..=0x7E).contains(&b) {
+                            final_byte = b;
+                            break;
+                        }
+                    }
+                    match final_byte {
+                        b's' => saved_width = Some(width),
+                        b'u' => {
+                            if let Some(sw) = saved_width {
+                                width = sw;
+                            }
+                        }
+                        b'C' => {
+                            let param = &s[param_start..i.saturating_sub(1)];
+                            let n = if param.is_empty() {
+                                1
+                            } else {
+                                param.parse::<usize>().unwrap_or(1)
+                            };
+                            width += n;
+                        }
+                        _ => {}
+                    }
+                    continue;
                 }
+                Some(&b'P') => {
+                    i = skip_st_terminated(bytes, i + 2);
+                    continue;
+                }
+                Some(&b'_') => {
+                    let end = skip_st_terminated(bytes, i + 2);
+                    let body_end = end.saturating_sub(2).max(i + 2).min(bytes.len());
+                    width += parse_kitty_display_cols(&s[i + 2..body_end]);
+                    i = end;
+                    continue;
+                }
+                Some(&b']') => {
+                    let end = skip_osc_terminated(bytes, i + 2);
+                    let body_end = if end >= 2 && bytes[end - 2] == 0x1b && bytes[end - 1] == b'\\'
+                    {
+                        end - 2
+                    } else if end >= 1 && bytes[end - 1] == 0x07 {
+                        end - 1
+                    } else {
+                        end
+                    };
+                    let body_end = body_end.max(i + 2).min(bytes.len());
+                    width += parse_iterm2_display_cols(&s[i + 2..body_end]);
+                    i = end;
+                    continue;
+                }
+                _ => {}
             }
-            continue;
         }
         let ch = s[i..].chars().next().unwrap();
         width += UnicodeWidthChar::width(ch).unwrap_or(0);
@@ -102,7 +293,7 @@ pub fn display_width_ansi(s: &str) -> usize {
     width
 }
 
-/// 按可见终端列宽安全截断含 ANSI CSI 序列的字符串，保留转义序列完整并在截断处补全 `…` 与重置序列
+/// 按可见终端列宽安全截断含 ANSI / 图形转义序列的字符串，保留转义序列完整并在截断处补全 `…` 与重置序列
 pub fn truncate_ansi_to_width(s: &str, max_width: usize) -> String {
     if max_width == 0 {
         return String::new();
@@ -119,19 +310,70 @@ pub fn truncate_ansi_to_width(s: &str, max_width: usize) -> String {
     let mut out = String::with_capacity(s.len() + 8);
 
     while i < bytes.len() {
-        if bytes[i] == 0x1b && bytes.get(i + 1) == Some(&b'[') {
-            saw_ansi = true;
-            let start = i;
-            i += 2;
-            while i < bytes.len() {
-                let b = bytes[i];
-                i += 1;
-                if (0x40..=0x7E).contains(&b) {
+        if bytes[i] == 0x1b {
+            // 1. 原子 Sixel 图形块：放不下时在块前整体截断，绝不拆散保存/恢复光标序列
+            if let Some((unit_end, cols)) = match_inline_sixel_unit(s, i) {
+                if used + cols > target {
                     break;
                 }
+                out.push_str(&s[i..unit_end]);
+                used += cols;
+                i = unit_end;
+                continue;
             }
-            out.push_str(&s[start..i]);
-            continue;
+            // 2. 原子 Kitty 图形块（含多分块）
+            if let Some((unit_end, cols)) = match_inline_kitty_unit(s, i) {
+                if cols > 0 && used + cols > target {
+                    break;
+                }
+                out.push_str(&s[i..unit_end]);
+                used += cols;
+                i = unit_end;
+                continue;
+            }
+            match bytes.get(i + 1) {
+                Some(&b'[') => {
+                    saw_ansi = true;
+                    let start = i;
+                    i += 2;
+                    while i < bytes.len() {
+                        let b = bytes[i];
+                        i += 1;
+                        if (0x40..=0x7E).contains(&b) {
+                            break;
+                        }
+                    }
+                    out.push_str(&s[start..i]);
+                    continue;
+                }
+                Some(&b'P') => {
+                    let end = skip_st_terminated(bytes, i + 2);
+                    out.push_str(&s[i..end]);
+                    i = end;
+                    continue;
+                }
+                Some(&b']') => {
+                    let end = skip_osc_terminated(bytes, i + 2);
+                    let body_end = if end >= 2 && bytes[end - 2] == 0x1b && bytes[end - 1] == b'\\'
+                    {
+                        end - 2
+                    } else if end >= 1 && bytes[end - 1] == 0x07 {
+                        end - 1
+                    } else {
+                        end
+                    };
+                    let body_end = body_end.max(i + 2).min(bytes.len());
+                    let cols = parse_iterm2_display_cols(&s[i + 2..body_end]);
+                    if cols > 0 && used + cols > target {
+                        break;
+                    }
+                    out.push_str(&s[i..end]);
+                    used += cols;
+                    i = end;
+                    continue;
+                }
+                _ => {}
+            }
         }
         let ch = s[i..].chars().next().unwrap();
         let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
@@ -166,12 +408,27 @@ pub enum Align {
     Right,
 }
 
-/// 表格单元格（先按纯文本计算 CJK 宽度补齐，再施加颜色，彻底避免 ANSI 转义序列破坏列对齐）
+/// 表格单元格（先按纯文本或内联表情宽度计算 CJK 列宽补齐，再施加颜色，彻底避免 ANSI/图形转义序列破坏列对齐）
 #[derive(Clone, Debug)]
 pub struct Cell {
     pub text: String,
     pub color: Option<Color>,
     pub bold: bool,
+    pub emotes: Option<HashMap<String, String>>,
+    pub sticker_url: Option<String>,
+}
+
+fn style_cell_slice(s: &str, color: Option<Color>, bold: bool, enable_color: bool) -> String {
+    if !enable_color || s.is_empty() {
+        return s.to_string();
+    }
+    use crossterm::style::Stylize;
+    match (color, bold) {
+        (Some(c), true) => s.with(c).bold().to_string(),
+        (Some(c), false) => s.with(c).to_string(),
+        (None, true) => s.bold().to_string(),
+        (None, false) => s.to_string(),
+    }
 }
 
 impl Cell {
@@ -180,6 +437,8 @@ impl Cell {
             text: text.into(),
             color: None,
             bold: false,
+            emotes: None,
+            sticker_url: None,
         }
     }
 
@@ -188,6 +447,8 @@ impl Cell {
             text: text.into(),
             color: Some(color),
             bold: false,
+            emotes: None,
+            sticker_url: None,
         }
     }
 
@@ -196,6 +457,8 @@ impl Cell {
             text: text.into(),
             color: Some(color),
             bold: true,
+            emotes: None,
+            sticker_url: None,
         }
     }
 
@@ -211,27 +474,68 @@ impl Cell {
         Self::colored(text, BILI_PINK)
     }
 
+    /// 为该单元格附加 API 返回的表情 URL 映射（支持内联图形与降级高亮）
+    pub fn with_emotes(mut self, emotes: HashMap<String, String>) -> Self {
+        if !emotes.is_empty() {
+            self.emotes = Some(emotes);
+        }
+        self
+    }
+
+    /// 为该单元格附加直播间大图表情贴纸 URL
+    pub fn with_sticker(mut self, sticker_url: Option<String>) -> Self {
+        self.sticker_url = sticker_url.filter(|s| !s.trim().is_empty());
+        self
+    }
+
     fn render_padded(&self, width: usize, align: Align, enable_color: bool) -> String {
+        self.render_padded_with_emotes(width, align, enable_color, None)
+            .0
+    }
+
+    fn render_padded_with_emotes(
+        &self,
+        width: usize,
+        align: Align,
+        enable_color: bool,
+        renderer: Option<&EmoteRenderer>,
+    ) -> (String, bool) {
+        if let Some(r) = renderer
+            && r.is_active()
+            && (self.emotes.is_some()
+                || self.sticker_url.is_some()
+                || self.text.contains('['))
+        {
+            let empty_map = HashMap::new();
+            let map = self.emotes.as_ref().unwrap_or(&empty_map);
+            let resolved = r.resolve_live_danmaku_segments(
+                &self.text,
+                map,
+                self.sticker_url.as_deref(),
+                false,
+            );
+            let truncated = truncate_resolved_segments(&resolved, width);
+            let rendered = render_segments_line(&truncated, enable_color, false, |s| {
+                style_cell_slice(s, self.color, self.bold, enable_color)
+            });
+            let pad = width.saturating_sub(rendered.visual_width);
+            let formatted = match align {
+                Align::Left => format!("{}{}", rendered.text, " ".repeat(pad)),
+                Align::Right => format!("{}{}", " ".repeat(pad), rendered.text),
+            };
+            return (formatted, rendered.has_sixel);
+        }
+
         let truncated = truncate_to_width(&self.text, width);
         let w = display_width(&truncated);
         let pad = width.saturating_sub(w);
+        let styled = style_cell_slice(&truncated, self.color, self.bold, enable_color);
 
-        let styled = if enable_color {
-            use crossterm::style::Stylize;
-            match (self.color, self.bold) {
-                (Some(c), true) => truncated.with(c).bold().to_string(),
-                (Some(c), false) => truncated.with(c).to_string(),
-                (None, true) => truncated.bold().to_string(),
-                (None, false) => truncated,
-            }
-        } else {
-            truncated
-        };
-
-        match align {
+        let formatted = match align {
             Align::Left => format!("{styled}{}", " ".repeat(pad)),
             Align::Right => format!("{}{styled}", " ".repeat(pad)),
-        }
+        };
+        (formatted, false)
     }
 }
 
@@ -266,6 +570,15 @@ impl InfoCard {
     }
 
     pub fn render(&self, max_term_width: usize, enable_color: bool) -> String {
+        self.render_with_emotes(max_term_width, enable_color, None)
+    }
+
+    pub fn render_with_emotes(
+        &self,
+        max_term_width: usize,
+        enable_color: bool,
+        renderer: Option<&EmoteRenderer>,
+    ) -> String {
         let label_width = self
             .rows
             .iter()
@@ -364,25 +677,68 @@ impl InfoCard {
             let row_used = label_width + 3 + val_width;
             let extra_pad = inner_width.saturating_sub(row_used);
 
-            let wrapped = wrap_to_width(&cell.text, val_width);
-            for (line_idx, seg) in wrapped.into_iter().enumerate() {
-                let seg_cell = Cell {
-                    text: seg,
-                    color: cell.color,
-                    bold: cell.bold,
-                };
-                let val_rendered = seg_cell.render_padded(val_width, Align::Left, enable_color);
-                let left_col = if line_idx == 0 {
-                    &key_rendered
-                } else {
-                    &blank_key
-                };
-                out.push(format!(
-                    "  {} {left_col}   {val_rendered}{} {}",
-                    border("│"),
-                    " ".repeat(extra_pad),
-                    border("│")
-                ));
+            if let Some(r) = renderer
+                && r.is_active()
+                && (cell.emotes.is_some()
+                    || cell.sticker_url.is_some()
+                    || cell.text.contains('['))
+            {
+                let empty_map = HashMap::new();
+                let map = cell.emotes.as_ref().unwrap_or(&empty_map);
+                let resolved = r.resolve_live_danmaku_segments(
+                    &cell.text,
+                    map,
+                    cell.sticker_url.as_deref(),
+                    false,
+                );
+                let wrapped = wrap_resolved_segments(&resolved, val_width);
+                for (line_idx, segs) in wrapped.iter().enumerate() {
+                    let rendered = render_segments_line(segs, enable_color, false, |s| {
+                        style_cell_slice(s, cell.color, cell.bold, enable_color)
+                    });
+                    let val_pad = val_width.saturating_sub(rendered.visual_width);
+                    let left_col = if line_idx == 0 {
+                        &key_rendered
+                    } else {
+                        &blank_key
+                    };
+                    let reserve = if rendered.has_sixel {
+                        SIXEL_LINE_RESERVE
+                    } else {
+                        ""
+                    };
+                    out.push(format!(
+                        "{reserve}  {} {left_col}   {}{}{} {}",
+                        border("│"),
+                        rendered.text,
+                        " ".repeat(val_pad),
+                        " ".repeat(extra_pad),
+                        border("│")
+                    ));
+                }
+            } else {
+                let wrapped = wrap_to_width(&cell.text, val_width);
+                for (line_idx, seg) in wrapped.into_iter().enumerate() {
+                    let seg_cell = Cell {
+                        text: seg,
+                        color: cell.color,
+                        bold: cell.bold,
+                        emotes: None,
+                        sticker_url: None,
+                    };
+                    let val_rendered = seg_cell.render_padded(val_width, Align::Left, enable_color);
+                    let left_col = if line_idx == 0 {
+                        &key_rendered
+                    } else {
+                        &blank_key
+                    };
+                    out.push(format!(
+                        "  {} {left_col}   {val_rendered}{} {}",
+                        border("│"),
+                        " ".repeat(extra_pad),
+                        border("│")
+                    ));
+                }
             }
         }
 
@@ -395,12 +751,20 @@ impl InfoCard {
     }
 
     pub fn print(&self) {
+        self.print_with_emotes(None);
+    }
+
+    pub fn print_with_emotes(&self, renderer: Option<&EmoteRenderer>) {
         if crate::cli::output::is_quiet() || crate::cli::output::is_json() {
             return;
         }
         use std::io::Write;
         let mut stdout = std::io::stdout().lock();
-        let _ = writeln!(stdout, "{}", self.render(terminal_width(), color_enabled()));
+        let _ = writeln!(
+            stdout,
+            "{}",
+            self.render_with_emotes(terminal_width(), color_enabled(), renderer)
+        );
     }
 }
 
@@ -488,6 +852,15 @@ pub fn compute_responsive_widths(columns: &[Column], max_term_width: usize) -> V
 
 /// 渲染并打印对齐数据表格
 pub fn print_table(columns: &[Column], rows: &[Vec<Cell>]) {
+    print_table_with_emotes(columns, rows, None);
+}
+
+/// 渲染并打印支持内联表情的数据表格（Sixel 行自动前置 `\n\x1b[1A`，且图形表情按 2 列精确对齐列宽）
+pub fn print_table_with_emotes(
+    columns: &[Column],
+    rows: &[Vec<Cell>],
+    renderer: Option<&EmoteRenderer>,
+) {
     if crate::cli::output::is_quiet() || crate::cli::output::is_json() {
         return;
     }
@@ -527,16 +900,21 @@ pub fn print_table(columns: &[Column], rows: &[Vec<Cell>]) {
 
     // 数据行
     for row in rows {
+        let mut row_has_sixel = false;
         let rendered_cols: Vec<String> = columns
             .iter()
             .zip(effective_widths.iter())
             .enumerate()
             .map(|(i, (col, &w))| {
                 let cell = row.get(i).cloned().unwrap_or_else(|| Cell::plain("-"));
-                cell.render_padded(w, col.align, enable_color)
+                let (rendered, has_sixel) =
+                    cell.render_padded_with_emotes(w, col.align, enable_color, renderer);
+                row_has_sixel |= has_sixel;
+                rendered
             })
             .collect();
-        if writeln!(stdout, "  {}", rendered_cols.join("  ")).is_err() {
+        let reserve = if row_has_sixel { SIXEL_LINE_RESERVE } else { "" };
+        if writeln!(stdout, "{reserve}  {}", rendered_cols.join("  ")).is_err() {
             return;
         }
     }
@@ -674,5 +1052,79 @@ mod tests {
         assert!(highlighted.ends_with("\x1b[0m"));
         assert_eq!(display_width_ansi(&highlighted), 30);
         assert!(highlighted.contains(&format!("\x1b[0m{bg}")));
+    }
+
+    #[test]
+    fn ansi_width_and_truncation_account_for_sixel_kitty_and_iterm2_graphics() {
+        let sixel = "哈哈\x1b[s\x1bP0;1;0q\"1;1;20;20#1;2;100;0;0#1~!\x1b\\\x1b[u\x1b[2C真棒";
+        assert_eq!(display_width_ansi(sixel), 10); // 4 + 2 + 4
+
+        let sixel_bg = "哈哈\x1b[s  \x1b[u\x1bP0;1;0q\"1;1;20;20\x1b\\\x1b[u\x1b[2C真棒";
+        assert_eq!(display_width_ansi(sixel_bg), 10);
+
+        let kitty_multi = "哈哈\x1b_Ga=T,f=100,c=2,r=1,q=2,m=1;AAAA\x1b\\\x1b_Gq=2,m=0;BBBB\x1b\\真棒";
+        assert_eq!(display_width_ansi(kitty_multi), 10);
+
+        let iterm = "哈哈\x1b]1337;File=inline=1;width=2;height=1:AAAA\x07真棒";
+        assert_eq!(display_width_ansi(iterm), 10);
+
+        // 截断至 6 列（目标内容宽 5）："哈哈"(4) + 图形(2) > 5，必须整体跳过图形，绝不撕裂转义序列
+        for line in [sixel, sixel_bg, kitty_multi, iterm] {
+            let t6 = truncate_ansi_to_width(line, 6);
+            assert_eq!(display_width_ansi(&t6), 5);
+            assert!(!t6.contains("\x1bP") && !t6.contains("\x1b_G") && !t6.contains("\x1b]1337"));
+            assert!(t6.ends_with('…'));
+
+            // 截断至 7 列（目标内容宽 6）：完整保留图形 + "…"
+            let t7 = truncate_ansi_to_width(line, 7);
+            assert_eq!(display_width_ansi(&t7), 7);
+            assert!(t7.ends_with('…'));
+        }
+
+        // 选中高亮背景条宽度必须严格等于 cols
+        let bg = "\x1b[48;2;46;52;68m";
+        let hi = apply_selection_bg(sixel_bg, 20, bg);
+        assert_eq!(display_width_ansi(&hi), 20);
+    }
+
+    #[test]
+    fn info_card_and_cell_preserve_uniform_width_with_sixel_emotes() {
+        use crate::ui::emote::encode::tests::make_test_png;
+        use crate::ui::emote::{CellPixelSize, EmoteProtocol, EmoteStore};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(EmoteStore::new(
+            Some(dir.path().to_path_buf()),
+            EmoteProtocol::Sixel,
+            CellPixelSize {
+                cell_w: 10,
+                cell_h: 20,
+            },
+            false,
+        ));
+        let url = "https://example.com/doge.png";
+        store.seed_raw_png(url, &make_test_png(32, 32));
+        let renderer = EmoteRenderer::with_store(store);
+        let map = HashMap::from([("[doge]".to_string(), url.to_string())]);
+
+        let cell = Cell::plain("哈哈[doge]吃瓜").with_emotes(map.clone());
+        let (padded, has_sixel) =
+            cell.render_padded_with_emotes(14, Align::Left, false, Some(&renderer));
+        assert!(has_sixel);
+        assert_eq!(display_width_ansi(&padded), 14);
+
+        let card = InfoCard::new("💬 根评论详情")
+            .add_plain_row("作者", "测试用户")
+            .add_row("内容", Cell::plain("太强了[doge]支持").with_emotes(map));
+        let rendered = card.render_with_emotes(80, false, Some(&renderer));
+        // 含 Sixel 的行前应自动插入 \n\x1b[1A，去除该预留控制符后每行视觉宽度必须完全一致
+        let normalized = rendered.replace(SIXEL_LINE_RESERVE, "");
+        let widths: Vec<usize> = normalized.lines().map(display_width_ansi).collect();
+        assert!(
+            widths.windows(2).all(|w| w[0] == w[1]),
+            "InfoCard with Sixel border width mismatch: widths={widths:?}\n{rendered}"
+        );
+        assert!(rendered.contains(SIXEL_LINE_RESERVE));
     }
 }
