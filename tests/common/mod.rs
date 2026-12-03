@@ -1292,7 +1292,11 @@ fn dispatch(
                         "pic": "//example.invalid/cover.jpg",
                         "author": "测试UP主",
                         "mid": 293793435,
+                        "typeid": "122",
+                        "typename": "野生技术协会",
                         "play": 12345,
+                        "danmaku": 67,
+                        "video_review": 67,
                         "duration": "03:45",
                         "pubdate": 1700000000
                     }]

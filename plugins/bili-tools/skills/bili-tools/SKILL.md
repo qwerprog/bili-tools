@@ -64,7 +64,8 @@ bit --json video download BV1SLyfzGEiL --audio-only -o audio.flac
 
 ### 5. Search, Rankings, User Profiles & Feeds
 ```bash
-bit --json search video "Rust" --order click
+# Prefer --compact with --json for video search screening (single-line JSON keeping pagination, partition, and core stats):
+bit --json search video "Rust" --order click --compact
 bit --json search hot --limit 20
 bit --json rank popular --page 1 --page-size 20
 bit --json user info [UID]

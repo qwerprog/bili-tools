@@ -19,7 +19,7 @@
 | `resolve` | `bit resolve <ID\|URL\|b23.tv> [--no-network]` |
 | `auth` | `login`, `status`, `logout`, `refresh`, `daily` |
 | `live` | `start`, `stop`, `status`, `info`, `title`, `area`, `following`, `stream`, `danmaku`, `chat`, `send`, `record` |
-| `search` | `video`, `user`, `live`, `hot` |
+| `search` | `video [--order ...\|--compact]`, `user`, `live`, `hot` |
 | `video` | `info`, `streams`, `subtitle`, `subtitle-upload`, `subtitle-list`, `subtitle-delete`, `summary`, `tags`, `related`, `danmaku`, `comments [--compact\|-i\|--root\|--raw]`, `comment (post\|like\|delete)`, `like`, `coin`, `triple`, `download`, `upload`, `append`, `replace`, `edit`, `topics`, `studio (ls\|show)` |
 | `user` | `info`, `videos`, `dynamics`, `follow`, `unfollow` |
 | `feed` | `bit feed [--type all\|video\|article] [--offset <CURSOR>]` |

@@ -210,7 +210,7 @@ Options:
 >
 > 常用默认参数与扩展选项：`video download` 默认 `-Q 120`、`-e avc`，`-o` 支持 `{title}`、`{bvid}`、`{aid}`、`{p}`、`{page}`、`{p_title}`、`{part}`、`{quality}`、`{codec}` 模板变量；`video danmaku` 默认 `--format xml`；`video subtitle` 默认 `--format srt` 并支持 `--lang <CODE>`；`video comments` 默认 `--sort hot` 且精简 `--json` 冗余装扮字段（可加 `--raw` 获取完整原始返回，`-i` 进入交互式评论 TUI，`--compact` 切换单行表）；`video comment post` 支持 `--root` / `--parent` 回复指定评论，`video comment like` 支持 `--cancel`；`user videos` 支持 `--keyword` 筛选，`user dynamics` 与 `feed` 均支持 `--offset <CURSOR>` 游标翻页。
 
-视频搜索需要让脚本或 Agent 筛选候选时，可用 `--json --compact` 输出单行 JSON。普通视频保留 BV/AV 号、链接、标题、UP 主、简介、时长、发布日期及常用互动数据，标题移除关键词高亮。分页字段和条目顺序保留，课程等其他类型的条目原样返回。单独使用 `--json` 仍会返回完整的搜索数据。
+视频搜索需要让脚本或 Agent 筛选候选时，可用 `--json --compact` 输出单行 JSON。普通视频保留 BV/AV 号、链接、标题、UP 主、分区、简介、时长、发布日期及常用互动数据（播放、弹幕、点赞、收藏、评论），标题移除关键词高亮。分页字段和条目顺序保留，课程等其他类型的条目原样返回。单独使用 `--json` 仍会返回完整的搜索数据。
 
 ### 外部依赖边界 (`ffmpeg`)
 

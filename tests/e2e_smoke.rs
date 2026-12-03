@@ -1098,6 +1098,10 @@ fn smoke_bt_binary_opaque_box_cli_and_mock_server() {
     assert_eq!(compact["numResults"], search_v["numResults"]);
     assert_eq!(compact["result"][0]["bvid"], search_v["result"][0]["bvid"]);
     assert_eq!(compact["result"][0]["title"], "Mock Rust Video");
+    assert_eq!(compact["result"][0]["typeid"], "122");
+    assert_eq!(compact["result"][0]["typename"], "野生技术协会");
+    assert_eq!(compact["result"][0]["danmaku"], 67);
+    assert!(compact["result"][0].get("video_review").is_none());
     assert!(compact["result"][0].get("pic").is_none());
     assert!(server.requests().iter().any(|r| {
         r.path == "/x/web-interface/wbi/search/type"

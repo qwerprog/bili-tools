@@ -24,9 +24,9 @@ fn search_title_text(mut title: &str) -> String {
 fn compact_video_search(mut data: Value) -> Value {
     const PAGE_FIELDS: &[&str] = &["page", "pagesize", "numResults", "numPages", "next", "result"];
     const VIDEO_FIELDS: &[&str] = &[
-        "type", "bvid", "aid", "arcurl", "title", "author", "mid", "description", "duration",
-        "episode_count_text", "pubdate", "play", "like", "favorites", "review", "tag",
-        "is_pay", "is_charge_video",
+        "type", "bvid", "aid", "arcurl", "title", "author", "mid", "typeid", "typename",
+        "description", "duration", "episode_count_text", "pubdate", "play", "danmaku", "like",
+        "favorites", "review", "tag", "is_pay", "is_charge_video",
     ];
 
     if let Some(page) = data.as_object_mut() {
@@ -349,6 +349,7 @@ mod tests {
             "exp_list": {"experiment": true},
             "result": [
                 {"type": "video", "bvid": "BV1test", "aid": 42,
+                 "typeid": "122", "typename": "野生技术协会", "danmaku": 39, "video_review": 39,
                  "title": "<em class=\"keyword\">Rust</em> Vec<T> </em> &amp; <em class=\"keyword\">more</em>",
                  "description": "完整简介\n第二行", "pic": "//example.invalid/cover"},
                 course.clone(),
@@ -361,6 +362,7 @@ mod tests {
                 "page": 2, "pagesize": 20, "numResults": 25, "numPages": 2, "next": 0,
                 "result": [
                     {"type": "video", "bvid": "BV1test", "aid": 42,
+                     "typeid": "122", "typename": "野生技术协会", "danmaku": 39,
                      "title": "Rust Vec<T> </em> & more", "description": "完整简介\n第二行"},
                     course,
                     {"type": "video", "aid": 43, "title": "只有 AV 号"},
