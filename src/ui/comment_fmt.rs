@@ -1,5 +1,8 @@
 use crate::api::comment::{CommentPageData, ReplyItem, SubReplyPageData};
-use crate::ui::components::{Cell, Column, InfoCard, print_table, wrap_to_width};
+use crate::ui::components::{
+    Cell, Column, InfoCard, print_table_with_emotes,
+};
+use crate::ui::emote::EmoteRenderer;
 use crate::ui::theme::{BILI_CYAN, BILI_PINK};
 use crate::utils::string::{display_width, format_timestamp, truncate_to_width};
 use crossterm::style::{Color, Stylize};
@@ -127,6 +130,7 @@ fn render_inline_sub_replies(
     video_label: &str,
     width: usize,
     use_color: bool,
+    emote_renderer: &EmoteRenderer,
 ) {
     if parent.replies.is_empty() && parent.rcount == 0 {
         return;
@@ -206,14 +210,18 @@ fn render_inline_sub_replies(
         let body_lines = if clean.is_empty() && !child.content.pictures.is_empty() {
             Vec::new()
         } else {
-            wrap_to_width(&clean, sub_body_w)
+            let emotes = child.emote_map();
+            emote_renderer.wrap_and_render(&clean, &emotes, sub_body_w, use_color, false, |s| {
+                s.to_string()
+            })
+        };
+        let line_prefix = if use_color {
+            format!("      {} ", cont_sym.dark_grey())
+        } else {
+            format!("      {cont_sym} ")
         };
         for line in body_lines {
-            if use_color {
-                let _ = writeln!(out, "      {} {}", cont_sym.dark_grey(), line);
-            } else {
-                let _ = writeln!(out, "      {cont_sym} {line}");
-            }
+            let _ = writeln!(out, "{}", line.into_scrolling_line(&line_prefix));
         }
         if !child.content.pictures.is_empty() {
             let pic_tag = format_picture_tag(child.content.pictures.len(), use_color);
@@ -245,6 +253,7 @@ fn render_inline_sub_replies(
 }
 
 /// 渲染默认可读的多行树状评论视图（保留完整换行与内嵌楼中楼）
+#[cfg(test)]
 pub fn render_comment_list(
     data: &CommentPageData,
     video_label: &str,
@@ -252,6 +261,27 @@ pub fn render_comment_list(
     sort_label: &str,
     width: usize,
     use_color: bool,
+) -> String {
+    render_comment_list_with_emotes(
+        data,
+        video_label,
+        page,
+        sort_label,
+        width,
+        use_color,
+        &EmoteRenderer::disabled(),
+    )
+}
+
+/// 渲染支持终端内联表情的多行树状评论视图
+pub fn render_comment_list_with_emotes(
+    data: &CommentPageData,
+    video_label: &str,
+    page: u32,
+    sort_label: &str,
+    width: usize,
+    use_color: bool,
+    emote_renderer: &EmoteRenderer,
 ) -> String {
     let entries = build_root_entries(data, page);
     if entries.is_empty() {
@@ -302,10 +332,13 @@ pub fn render_comment_list(
         let body_lines = if clean.is_empty() && !reply.content.pictures.is_empty() {
             Vec::new()
         } else {
-            wrap_to_width(&clean, body_w)
+            let emotes = reply.emote_map();
+            emote_renderer.wrap_and_render(&clean, &emotes, body_w, use_color, false, |s| {
+                s.to_string()
+            })
         };
         for seg in body_lines {
-            let _ = writeln!(out, "      {seg}");
+            let _ = writeln!(out, "{}", seg.into_scrolling_line("      "));
         }
 
         if !reply.content.pictures.is_empty() {
@@ -318,7 +351,15 @@ pub fn render_comment_list(
 
         let _ = writeln!(out, "      {}", format_stats_line(reply, use_color));
 
-        render_inline_sub_replies(&mut out, reply, upper_mid, video_label, width, use_color);
+        render_inline_sub_replies(
+            &mut out,
+            reply,
+            upper_mid,
+            video_label,
+            width,
+            use_color,
+            emote_renderer,
+        );
 
         if idx + 1 < entries.len() {
             let rule = "─".repeat(sep_w);
@@ -388,17 +429,18 @@ pub fn build_root_info_card(
         .add_row("作者", Cell::bold_colored(author_label, Color::White))
         .add_row("互动", Cell::pink(stats))
         .add_plain_row("时间", time_line)
-        .add_plain_row("内容", body)
+        .add_row("内容", Cell::plain(body).with_emotes(root_item.emote_map()))
 }
 
-/// 渲染指定根评论下的完整多行楼中楼列表
-pub fn render_sub_reply_list(
+/// 渲染指定根评论下的完整多行楼中楼列表（支持终端内联表情）
+pub fn render_sub_reply_list_with_emotes(
     sub: &SubReplyPageData,
     root_rpid: i64,
     video_label: &str,
     page: u32,
     width: usize,
     use_color: bool,
+    emote_renderer: &EmoteRenderer,
 ) -> String {
     if sub.replies.is_empty() {
         return String::new();
@@ -442,10 +484,13 @@ pub fn render_sub_reply_list(
         let body_lines = if clean.is_empty() && !r.content.pictures.is_empty() {
             Vec::new()
         } else {
-            wrap_to_width(&clean, wrap_w)
+            let emotes = r.emote_map();
+            emote_renderer.wrap_and_render(&clean, &emotes, wrap_w, use_color, false, |s| {
+                s.to_string()
+            })
         };
         for seg in body_lines {
-            let _ = writeln!(out, "      {seg}");
+            let _ = writeln!(out, "{}", seg.into_scrolling_line("      "));
         }
         if !r.content.pictures.is_empty() {
             let _ = writeln!(
@@ -480,8 +525,11 @@ pub fn render_sub_reply_list(
     out
 }
 
-/// 紧凑单行表格模式 (`--compact`)
-pub fn print_comments_compact_table(data: &CommentPageData) {
+/// 紧凑单行表格模式 (`--compact`，支持终端内联表情)
+pub fn print_comments_compact_table_with_emotes(
+    data: &CommentPageData,
+    emote_renderer: &EmoteRenderer,
+) {
     let cols = [
         Column::right("RPID", 14),
         Column::left("用户", 16),
@@ -501,11 +549,11 @@ pub fn print_comments_compact_table(data: &CommentPageData) {
                 Cell::pink(r.like.to_string()),
                 Cell::plain(r.rcount.to_string()),
                 Cell::muted(format_timestamp(r.ctime)),
-                Cell::plain(truncate_to_width(msg.trim(), 36)),
+                Cell::plain(msg.trim()).with_emotes(r.emote_map()),
             ]
         })
         .collect();
-    print_table(&cols, &rows);
+    print_table_with_emotes(&cols, &rows, Some(emote_renderer));
     let _ = display_width("");
 }
 
@@ -538,6 +586,7 @@ mod tests {
                     img_width: 100,
                     img_height: 100,
                 }],
+                ..Default::default()
             },
             reply_control: Some(ReplyControl {
                 location: Some("IP属地：江苏".to_string()),
@@ -565,6 +614,7 @@ mod tests {
             content: ReplyContent {
                 message: "这是一条非常长的一级评论，用于确认默认终端展示模式不会在 36 列就提前截断导致内容缺失".to_string(),
                 pictures: vec![],
+                ..Default::default()
             },
             reply_control: Some(ReplyControl {
                 location: Some("IP属地：广东".to_string()),
@@ -591,6 +641,7 @@ mod tests {
                 content: ReplyContent {
                     message: "这是一条同样不会被截断的楼中楼完整长回复内容，包含足够多的字符以验证完整多行换行渲染".to_string(),
                     pictures: vec![],
+                    ..Default::default()
                 },
                 reply_control: Some(ReplyControl {
                     location: Some("IP属地：新加坡".to_string()),
@@ -655,5 +706,64 @@ mod tests {
         assert!(stripped.contains("以验证完整多行换行渲染"));
         assert!(rendered.contains("还有 4 条回复，查看全部: bit video comments BV1xx --root 2002"));
         assert!(rendered.contains("下一页: --page 2"));
+    }
+
+    #[test]
+    fn render_comment_list_with_sixel_emotes_prefixes_reserve_and_degrades_missing_url() {
+        use crate::api::comment::ReplyEmote;
+        use crate::ui::emote::encode::tests::make_test_png;
+        use crate::ui::emote::{CellPixelSize, EmoteProtocol, EmoteStore, SIXEL_LINE_RESERVE};
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(EmoteStore::new(
+            Some(dir.path().to_path_buf()),
+            EmoteProtocol::Sixel,
+            CellPixelSize {
+                cell_w: 10,
+                cell_h: 20,
+            },
+            false,
+        ));
+        let doge_url = "https://example.com/doge.png";
+        store.seed_raw_png(doge_url, &make_test_png(32, 32));
+        let renderer = EmoteRenderer::with_store(store);
+
+        let mut data = sample_comment_page();
+        data.replies[1].content.message = "太强了[doge]真绝[缺失表情]！".to_string();
+        data.replies[1].content.emote = HashMap::from([
+            (
+                "[doge]".to_string(),
+                ReplyEmote {
+                    text: "[doge]".to_string(),
+                    url: doge_url.to_string(),
+                },
+            ),
+            (
+                "[缺失表情]".to_string(),
+                ReplyEmote {
+                    text: "[缺失表情]".to_string(),
+                    url: String::new(),
+                },
+            ),
+        ]);
+
+        let rendered = render_comment_list_with_emotes(&data, "BV1xx", 1, "按热度", 100, false, &renderer);
+        assert!(rendered.contains(&format!("{SIXEL_LINE_RESERVE}      太强了\x1b[s\x1bP0;1;0q")));
+        assert!(rendered.contains("\x1b\\\x1b[u\x1b[2C真绝[缺失表情]！"));
+
+        // 禁用渲染器（如非 TTY 管道）绝不输出任何图形转义
+        let plain = render_comment_list_with_emotes(
+            &data,
+            "BV1xx",
+            1,
+            "按热度",
+            100,
+            false,
+            &EmoteRenderer::disabled(),
+        );
+        assert!(plain.contains("太强了[doge]真绝[缺失表情]！"));
+        assert!(!plain.contains('\x1b'));
     }
 }

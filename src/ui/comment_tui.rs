@@ -7,7 +7,10 @@ use crate::cli::output::is_json;
 use crate::error::{BiliLiveError, Result};
 use crate::ui::comment_fmt::{build_root_entries, format_author_badges};
 use crate::ui::components::{
-    apply_selection_bg, slice_input_window, truncate_ansi_to_width, wrap_to_width,
+    apply_selection_bg, slice_input_window, truncate_ansi_to_width,
+};
+use crate::ui::emote::{
+    EmoteRenderer, KITTY_DELETE_ALL, SYNC_OUTPUT_BEGIN, SYNC_OUTPUT_END,
 };
 use crate::ui::theme::{BILI_CYAN, BILI_PINK, color_enabled};
 use crate::utils::string::{display_width, format_timestamp, pad_to_width, truncate_to_width};
@@ -193,6 +196,7 @@ enum TuiEvent {
         rpid: i64,
         result: std::result::Result<(), String>,
     },
+    EmoteReady,
 }
 
 pub(crate) fn format_reply_message(target: &ComposeTarget, raw_input: &str) -> String {
@@ -929,8 +933,66 @@ pub fn run_comment_tui(ctx: CommentTuiContext) -> Result<()> {
     }
 
     let _guard = TerminalGuard::enter()?;
+    let emote_renderer = EmoteRenderer::from_runtime();
     let (tx, rx) = mpsc::channel::<TuiEvent>();
     let mut state = CommentTuiState::new(&ctx);
+
+    let emote_req_tx: Option<mpsc::Sender<(Vec<String>, Vec<String>)>> =
+        if emote_renderer.is_active() {
+            let (etx, erx) = mpsc::channel::<(Vec<String>, Vec<String>)>();
+            let store = emote_renderer.store_handle();
+            let notify_tx = tx.clone();
+            std::thread::spawn(move || {
+                let mut fallback_loaded = false;
+                while let Ok((mut urls, unresolved)) = erx.recv() {
+                    let mut changed = false;
+                    if !unresolved.is_empty() && !fallback_loaded {
+                        store.ensure_fallback_index_loaded();
+                        fallback_loaded = true;
+                        changed = true;
+                    }
+                    for tok in &unresolved {
+                        if let Some(u) = store.lookup_fallback_url(tok, false) {
+                            urls.push(u);
+                        }
+                    }
+                    if store.protocol().is_graphical() && !urls.is_empty() {
+                        store.prefetch_urls(urls.iter().map(String::as_str));
+                        changed = true;
+                    }
+                    if changed && notify_tx.send(TuiEvent::EmoteReady).is_err() {
+                        break;
+                    }
+                }
+            });
+            Some(etx)
+        } else {
+            None
+        };
+
+    let queue_threads_emotes = |threads: &[CommentThread]| {
+        let Some(ref etx) = emote_req_tx else {
+            return;
+        };
+        let mut all_urls = Vec::new();
+        let mut all_unresolved = Vec::new();
+        let mut inspect_reply = |r: &ReplyItem| {
+            let clean = r.clean_message();
+            let map = r.emote_map();
+            let (urls, unresolved) = emote_renderer.inspect_uncached_for_tui(&clean, &map, None);
+            all_urls.extend(urls);
+            all_unresolved.extend(unresolved);
+        };
+        for th in threads {
+            inspect_reply(&th.root);
+            for sr in &th.sub_replies {
+                inspect_reply(sr);
+            }
+        }
+        if !all_urls.is_empty() || !all_unresolved.is_empty() {
+            let _ = etx.send((all_urls, all_unresolved));
+        }
+    };
 
     if let Some(root_rpid) = ctx.initial_root {
         spawn_fetch_root(
@@ -968,20 +1030,29 @@ pub fn run_comment_tui(ctx: CommentTuiContext) -> Result<()> {
                     page,
                     sort,
                     result,
-                } => state.apply_page_loaded(req_id, page, sort, result),
+                } => {
+                    state.apply_page_loaded(req_id, page, sort, result);
+                    queue_threads_emotes(&state.threads);
+                }
                 TuiEvent::RootLoaded {
                     req_id,
                     root_rpid,
                     page,
                     result,
-                } => state.apply_root_loaded(req_id, root_rpid, page, result),
+                } => {
+                    state.apply_root_loaded(req_id, root_rpid, page, result);
+                    queue_threads_emotes(&state.threads);
+                }
                 TuiEvent::SubRepliesLoaded {
                     req_id,
                     thread_rpid,
                     page,
                     append,
                     result,
-                } => state.apply_sub_replies_loaded(req_id, thread_rpid, page, append, result),
+                } => {
+                    state.apply_sub_replies_loaded(req_id, thread_rpid, page, append, result);
+                    queue_threads_emotes(&state.threads);
+                }
                 TuiEvent::LikeDone {
                     rpid,
                     cancel,
@@ -992,8 +1063,12 @@ pub fn run_comment_tui(ctx: CommentTuiContext) -> Result<()> {
                     draft,
                     sent_message,
                     result,
-                } => state.apply_post_done(ctx.aid, target, draft, sent_message, result),
+                } => {
+                    state.apply_post_done(ctx.aid, target, draft, sent_message, result);
+                    queue_threads_emotes(&state.threads);
+                }
                 TuiEvent::DeleteDone { rpid, result } => state.apply_delete_done(rpid, result),
+                TuiEvent::EmoteReady => {}
             }
         }
 
@@ -1015,7 +1090,7 @@ pub fn run_comment_tui(ctx: CommentTuiContext) -> Result<()> {
         }
 
         if dirty {
-            render_tui_frame(&mut state)?;
+            render_tui_frame(&mut state, &emote_renderer)?;
             dirty = false;
         }
 
@@ -1810,14 +1885,21 @@ fn spawn_fetch_subs(
     });
 }
 
-fn render_tui_frame(state: &mut CommentTuiState) -> Result<()> {
+fn render_tui_frame(state: &mut CommentTuiState, emote_renderer: &EmoteRenderer) -> Result<()> {
     let (cols_u16, rows_u16) = crossterm::terminal::size().unwrap_or((88, 26));
     let cols = (cols_u16 as usize).max(40);
     let rows = (rows_u16 as usize).max(12);
     let use_color = color_enabled();
+    let is_kitty = emote_renderer.is_kitty();
 
     let mut stdout = std::io::stdout();
+    if is_kitty {
+        write!(stdout, "{SYNC_OUTPUT_BEGIN}").ok();
+    }
     queue!(stdout, Hide, MoveTo(0, 0)).map_err(BiliLiveError::Io)?;
+    if is_kitty {
+        write!(stdout, "{KITTY_DELETE_ALL}").ok();
+    }
 
     // ── 顶部第 0 行：视频与分页信息 ──
     let sort_label = if state.root_mode_rpid.is_some() {
@@ -1908,7 +1990,15 @@ fn render_tui_frame(state: &mut CommentTuiState) -> Result<()> {
         for (ni, node) in nodes.iter().enumerate() {
             let is_sel = ni == sel_idx;
             let start_line = visual_lines.len();
-            render_node_lines(state, *node, is_sel, cols, use_color, &mut visual_lines);
+            render_node_lines_with_emotes(
+                state,
+                *node,
+                is_sel,
+                cols,
+                use_color,
+                emote_renderer,
+                &mut visual_lines,
+            );
             let end_line = visual_lines.len();
             node_ranges.push((start_line, end_line));
         }
@@ -2279,6 +2369,9 @@ fn render_tui_frame(state: &mut CommentTuiState) -> Result<()> {
     if let Some((cx, cy)) = cursor_pos {
         queue!(stdout, MoveTo(cx, cy), Show).map_err(BiliLiveError::Io)?;
     }
+    if is_kitty {
+        write!(stdout, "{SYNC_OUTPUT_END}").ok();
+    }
     stdout.flush().map_err(BiliLiveError::Io)?;
     Ok(())
 }
@@ -2351,12 +2444,33 @@ fn push_node_line(line: String, is_sel: bool, cols: usize, use_color: bool, out:
     }
 }
 
+#[cfg(test)]
 fn render_node_lines(
     state: &CommentTuiState,
     node: NodeRef,
     is_sel: bool,
     cols: usize,
     use_color: bool,
+    out: &mut Vec<String>,
+) {
+    render_node_lines_with_emotes(
+        state,
+        node,
+        is_sel,
+        cols,
+        use_color,
+        &EmoteRenderer::disabled(),
+        out,
+    );
+}
+
+fn render_node_lines_with_emotes(
+    state: &CommentTuiState,
+    node: NodeRef,
+    is_sel: bool,
+    cols: usize,
+    use_color: bool,
+    emote_renderer: &EmoteRenderer,
     out: &mut Vec<String>,
 ) {
     let head_gutter = if is_sel {
@@ -2443,11 +2557,18 @@ fn render_node_lines(
             let body_lines = if clean.is_empty() && !r.content.pictures.is_empty() {
                 Vec::new()
             } else {
-                wrap_to_width(&clean, body_w)
+                let emotes = r.emote_map();
+                emote_renderer.wrap_and_render(
+                    &clean,
+                    &emotes,
+                    body_w,
+                    use_color,
+                    is_sel && use_color,
+                    |s| highlight_query_spans(s, search_q, is_sel, use_color),
+                )
             };
             for seg in body_lines {
-                let highlighted = highlight_query_spans(&seg, search_q, is_sel, use_color);
-                let line = format!(" {cont_gutter}   {highlighted}");
+                let line = format!(" {cont_gutter}   {}", seg.text);
                 push_node_line(line, is_sel, cols, use_color, out);
             }
             if !r.content.pictures.is_empty() {
@@ -2532,14 +2653,21 @@ fn render_node_lines(
             let body_lines = if clean.is_empty() && !sr.content.pictures.is_empty() {
                 Vec::new()
             } else {
-                wrap_to_width(&clean, sub_w)
+                let emotes = sr.emote_map();
+                emote_renderer.wrap_and_render(
+                    &clean,
+                    &emotes,
+                    sub_w,
+                    use_color,
+                    is_sel && use_color,
+                    |s| highlight_query_spans(s, search_q, is_sel, use_color),
+                )
             };
             for seg in body_lines {
-                let highlighted = highlight_query_spans(&seg, search_q, is_sel, use_color);
                 let line = if use_color {
-                    format!(" {cont_gutter}   {} {highlighted}", cont.dark_grey())
+                    format!(" {cont_gutter}   {} {}", cont.dark_grey(), seg.text)
                 } else {
-                    format!(" {cont_gutter}   {cont} {highlighted}")
+                    format!(" {cont_gutter}   {cont} {}", seg.text)
                 };
                 push_node_line(line, is_sel, cols, use_color, out);
             }
@@ -3154,5 +3282,61 @@ mod tests {
         let hl = highlight_query_spans("Rust 实现很丝滑", "rust", false, true);
         assert!(hl.contains("Rust"));
         assert!(hl.contains("\x1b["));
+    }
+
+    #[test]
+    fn comment_tui_selected_node_with_sixel_emote_maintains_exact_selection_bar_width() {
+        use crate::api::comment::ReplyEmote;
+        use crate::ui::components::display_width_ansi;
+        use crate::ui::emote::encode::tests::make_test_png;
+        use crate::ui::emote::{CellPixelSize, EmoteProtocol, EmoteStore};
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(EmoteStore::new(
+            Some(dir.path().to_path_buf()),
+            EmoteProtocol::Sixel,
+            CellPixelSize {
+                cell_w: 10,
+                cell_h: 20,
+            },
+            false,
+        ));
+        let url = "https://example.com/doge.png";
+        store.seed_raw_png(url, &make_test_png(32, 32));
+        let renderer = EmoteRenderer::with_store(store);
+
+        let mut reply = make_reply(300, 10, "Alice", "好耶[doge]冲呀", 0);
+        reply.content.emote = HashMap::from([(
+            "[doge]".to_string(),
+            ReplyEmote {
+                text: "[doge]".to_string(),
+                url: url.to_string(),
+            },
+        )]);
+
+        let mut state = CommentTuiState::new(&make_ctx(None));
+        state.threads = vec![CommentThread::from_root(reply, false)];
+
+        let cols = 60usize;
+        let mut lines = Vec::new();
+        render_node_lines_with_emotes(
+            &state,
+            NodeRef::Root { thread_idx: 0 },
+            true,
+            cols,
+            true,
+            &renderer,
+            &mut lines,
+        );
+
+        let body_line = lines
+            .iter()
+            .find(|l| l.contains("\x1bP0;1;0q"))
+            .expect("selected body line should include Sixel graphic");
+        // 选中行应使用背景空格占位 + 全宽高亮条，且视觉列宽严格等于 cols
+        assert!(body_line.contains("\x1b[s  \x1b[u\x1bP0;1;0q"));
+        assert_eq!(display_width_ansi(body_line), cols);
     }
 }

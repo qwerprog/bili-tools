@@ -70,6 +70,7 @@ impl CellPixelSize {
     }
 
     /// 正方形表情等比缩放边长上限 `min(2 * cell_w, cell_h)`
+    #[cfg(test)]
     pub fn square_limit(self) -> u32 {
         let (max_w, max_h) = self.max_emote_box();
         max_w.min(max_h)

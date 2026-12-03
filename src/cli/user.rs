@@ -1,12 +1,15 @@
 use crate::cli::args::UserCommands;
 use crate::cli::output::{is_json, print_json, print_spacer};
 use crate::error::Result;
-use crate::ui::components::{Cell, Column, InfoCard, print_section_header, print_table};
+use crate::ui::components::{
+    Cell, Column, InfoCard, print_section_header, print_table, print_table_with_emotes,
+};
 use crate::ui::theme::BILI_CYAN;
 use crate::utils::string::{format_num, format_timestamp, truncate_to_width};
 use crate::{user_info, user_success};
 use crossterm::style::Color;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 
 fn extract_single_dynamic_summary(item: &Value) -> String {
     let md = &item["modules"]["module_dynamic"];
@@ -175,6 +178,50 @@ fn dynamic_type_label(dtype: &str) -> &'static str {
     }
 }
 
+fn collect_rich_text_emotes(nodes: Option<&Vec<Value>>, out: &mut HashMap<String, String>) {
+    let Some(arr) = nodes else {
+        return;
+    };
+    for node in arr {
+        if node["type"].as_str() == Some("RICH_TEXT_NODE_TYPE_EMOJI") {
+            let text = node["emoji"]["text"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .or_else(|| node["text"].as_str().filter(|s| !s.is_empty()));
+            let url = node["emoji"]["icon_url"].as_str().unwrap_or("").trim();
+            if let Some(name) = text {
+                out.entry(name.to_string()).or_insert_with(|| url.to_string());
+            }
+        }
+    }
+}
+
+/// 从动态条目（含图文 opus 与转发原动态 orig）提取 `[表情名] -> PNG URL` 映射
+pub(crate) fn extract_dynamic_emotes(item: &Value) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let md = &item["modules"]["module_dynamic"];
+    collect_rich_text_emotes(md["desc"]["rich_text_nodes"].as_array(), &mut map);
+    collect_rich_text_emotes(
+        md["major"]["opus"]["summary"]["rich_text_nodes"].as_array(),
+        &mut map,
+    );
+    if let Some(obj) = md["desc"]["emote"].as_object() {
+        for (k, v) in obj {
+            let name = v["text"].as_str().filter(|s| !s.is_empty()).unwrap_or(k);
+            let url = v["url"].as_str().unwrap_or("").trim();
+            if !name.is_empty() {
+                map.entry(name.to_string()).or_insert_with(|| url.to_string());
+            }
+        }
+    }
+    if item["orig"].is_object() {
+        for (k, v) in extract_dynamic_emotes(&item["orig"]) {
+            map.entry(k).or_insert(v);
+        }
+    }
+    map
+}
+
 pub(crate) fn render_dynamics_table(title: &str, data: &Value) {
     let items = data["items"].as_array();
     let has_more = data["has_more"].as_bool().unwrap_or(false);
@@ -195,6 +242,19 @@ pub(crate) fn render_dynamics_table(title: &str, data: &Value) {
 
     match items {
         Some(list) if !list.is_empty() => {
+            let emote_renderer = crate::ui::emote::EmoteRenderer::from_runtime();
+            let extracted: Vec<(String, HashMap<String, String>)> = list
+                .iter()
+                .map(|item| (extract_dynamic_summary(item), extract_dynamic_emotes(item)))
+                .collect();
+            if emote_renderer.is_active() {
+                emote_renderer.prefetch_page(
+                    extracted
+                        .iter()
+                        .map(|(summary, map)| (summary.as_str(), map, None)),
+                );
+            }
+
             let cols = [
                 Column::left("动态ID", 20),
                 Column::left("UP主", 14),
@@ -204,14 +264,14 @@ pub(crate) fn render_dynamics_table(title: &str, data: &Value) {
             ];
             let rows: Vec<Vec<Cell>> = list
                 .iter()
-                .map(|item| {
+                .zip(extracted)
+                .map(|(item, (summary, emotes))| {
                     let id_str = item["id_str"].as_str().unwrap_or("-");
                     let author = item["modules"]["module_author"]["name"]
                         .as_str()
                         .unwrap_or("-");
                     let dtype = item["type"].as_str().unwrap_or("");
                     let label = dynamic_type_label(dtype);
-                    let summary = extract_dynamic_summary(item);
                     let pub_time = item["modules"]["module_author"]["pub_time"]
                         .as_str()
                         .map(str::trim)
@@ -229,12 +289,12 @@ pub(crate) fn render_dynamics_table(title: &str, data: &Value) {
                         Cell::cyan(truncate_to_width(id_str, 20)),
                         Cell::plain(truncate_to_width(author, 14)),
                         Cell::pink(label),
-                        Cell::plain(truncate_to_width(&summary, 36)),
+                        Cell::plain(summary).with_emotes(emotes),
                         Cell::muted(truncate_to_width(&pub_time, 16)),
                     ]
                 })
                 .collect();
-            print_table(&cols, &rows);
+            print_table_with_emotes(&cols, &rows, Some(&emote_renderer));
             print_spacer();
         }
         _ => {
@@ -543,6 +603,64 @@ mod tests {
         assert_eq!(
             extract_dynamic_summary(&fwd_item),
             "转发评语 // @原作者: 专栏标题"
+        );
+    }
+
+    #[test]
+    fn extract_dynamic_emotes_collects_desc_opus_and_forwarded_orig_emojis() {
+        let item = json!({
+            "type": "DYNAMIC_TYPE_FORWARD",
+            "modules": {
+                "module_dynamic": {
+                    "desc": {
+                        "text": "哈哈[doge]",
+                        "rich_text_nodes": [
+                            { "type": "RICH_TEXT_NODE_TYPE_TEXT", "text": "哈哈" },
+                            {
+                                "type": "RICH_TEXT_NODE_TYPE_EMOJI",
+                                "text": "[doge]",
+                                "emoji": {
+                                    "text": "[doge]",
+                                    "icon_url": "https://i0.hdslb.com/bfs/emote/doge.png"
+                                }
+                            }
+                        ]
+                    }
+                }
+            },
+            "orig": {
+                "type": "DYNAMIC_TYPE_DRAW",
+                "modules": {
+                    "module_dynamic": {
+                        "major": {
+                            "type": "MAJOR_TYPE_OPUS",
+                            "opus": {
+                                "summary": {
+                                    "text": "吃瓜[吃瓜]",
+                                    "rich_text_nodes": [
+                                        {
+                                            "type": "RICH_TEXT_NODE_TYPE_EMOJI",
+                                            "emoji": {
+                                                "text": "[吃瓜]",
+                                                "icon_url": "https://i0.hdslb.com/bfs/emote/chigua.png"
+                                            }
+                                        }
+                                    ]
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        let map = extract_dynamic_emotes(&item);
+        assert_eq!(
+            map.get("[doge]").map(String::as_str),
+            Some("https://i0.hdslb.com/bfs/emote/doge.png")
+        );
+        assert_eq!(
+            map.get("[吃瓜]").map(String::as_str),
+            Some("https://i0.hdslb.com/bfs/emote/chigua.png")
         );
     }
 }

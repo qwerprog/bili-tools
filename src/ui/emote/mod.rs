@@ -260,6 +260,7 @@ impl EmoteRenderer {
         }
     }
 
+    #[cfg(test)]
     pub fn with_store(store: Arc<EmoteStore>) -> Self {
         Self { store }
     }
@@ -481,23 +482,6 @@ impl EmoteRenderer {
             .iter()
             .map(|line| render_segments_line(line, use_color, paint_sixel_bg, &mut style_text))
             .collect()
-    }
-
-    /// 截断到目标列宽并渲染为单行（适用于表格单元格，确保图形表情不溢出列宽且不截断转义码）
-    pub fn truncate_and_render<F>(
-        &self,
-        text: &str,
-        api_emotes: &HashMap<String, String>,
-        max_width: usize,
-        use_color: bool,
-        style_text: F,
-    ) -> RenderedLine
-    where
-        F: FnMut(&str) -> String,
-    {
-        let resolved = self.resolve_segments(text, api_emotes, false);
-        let truncated = truncate_resolved_segments(&resolved, max_width);
-        render_segments_line(&truncated, use_color, false, style_text)
     }
 
     /// 不换行不截断，直接内联渲染单行（适用于流式弹幕输出）

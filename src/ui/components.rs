@@ -569,6 +569,7 @@ impl InfoCard {
         self.add_row(key, Cell::plain(value))
     }
 
+    #[cfg(test)]
     pub fn render(&self, max_term_width: usize, enable_color: bool) -> String {
         self.render_with_emotes(max_term_width, enable_color, None)
     }

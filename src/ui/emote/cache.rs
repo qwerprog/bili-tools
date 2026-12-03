@@ -178,10 +178,6 @@ impl EmoteStore {
         self.protocol
     }
 
-    pub fn cell(&self) -> CellPixelSize {
-        self.cell
-    }
-
     fn proto_cache_subdir(&self) -> Option<String> {
         match self.protocol {
             EmoteProtocol::Sixel => Some(format!("sixel_{}x{}", self.cell.cell_w, self.cell.cell_h)),

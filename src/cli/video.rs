@@ -1706,6 +1706,14 @@ pub fn handle_video(cmd: VideoCommands) -> Result<()> {
                     return Ok(());
                 }
 
+                let emote_renderer = crate::ui::emote::EmoteRenderer::from_runtime();
+                if emote_renderer.is_active() {
+                    let entries = sub.collect_emote_prefetch_entries();
+                    emote_renderer.prefetch_page(
+                        entries.iter().map(|(msg, map)| (msg.as_str(), map, None)),
+                    );
+                }
+
                 print_spacer();
                 if let Some(ref root_item) = sub.root
                     && root_item.rpid > 0
@@ -1715,7 +1723,7 @@ pub fn handle_video(cmd: VideoCommands) -> Result<()> {
                         sub.upper_mid(),
                         sub.page.count,
                     );
-                    card.print();
+                    card.print_with_emotes(Some(&emote_renderer));
                     print_spacer();
                 }
 
@@ -1733,13 +1741,14 @@ pub fn handle_video(cmd: VideoCommands) -> Result<()> {
                     )),
                 );
                 if !is_quiet() {
-                    let rendered = crate::ui::comment_fmt::render_sub_reply_list(
+                    let rendered = crate::ui::comment_fmt::render_sub_reply_list_with_emotes(
                         &sub,
                         root_rpid,
                         &video,
                         page,
                         terminal_width(),
                         color_enabled(),
+                        &emote_renderer,
                     );
                     write_stdout_broken_pipe_safe(&rendered)?;
                 }
@@ -1763,6 +1772,13 @@ pub fn handle_video(cmd: VideoCommands) -> Result<()> {
                 return Ok(());
             }
 
+            let emote_renderer = crate::ui::emote::EmoteRenderer::from_runtime();
+            if emote_renderer.is_active() {
+                let entries = data.collect_emote_prefetch_entries();
+                emote_renderer
+                    .prefetch_page(entries.iter().map(|(msg, map)| (msg.as_str(), map, None)));
+            }
+
             let sort_label = match sort {
                 crate::cli::args::CommentSort::Hot => "按热度",
                 crate::cli::args::CommentSort::Time => "按时间",
@@ -1779,19 +1795,23 @@ pub fn handle_video(cmd: VideoCommands) -> Result<()> {
             );
 
             if compact {
-                crate::ui::comment_fmt::print_comments_compact_table(&data);
+                crate::ui::comment_fmt::print_comments_compact_table_with_emotes(
+                    &data,
+                    &emote_renderer,
+                );
                 print_spacer();
                 return Ok(());
             }
 
             if !is_quiet() {
-                let rendered = crate::ui::comment_fmt::render_comment_list(
+                let rendered = crate::ui::comment_fmt::render_comment_list_with_emotes(
                     &data,
                     &video,
                     page,
                     sort_label,
                     terminal_width(),
                     color_enabled(),
+                    &emote_renderer,
                 );
                 write_stdout_broken_pipe_safe(&rendered)?;
             }

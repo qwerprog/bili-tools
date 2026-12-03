@@ -758,15 +758,17 @@ pub(crate) fn handle_live_danmaku(room: String, limit: u32) -> Result<()> {
         return Ok(());
     }
 
+    struct SnapshotDanmakuRow<'a> {
+        timeline: &'a str,
+        nickname: &'a str,
+        is_admin: bool,
+        text: &'a str,
+        emotes: std::collections::HashMap<String, String>,
+        sticker_url: Option<String>,
+    }
+
     let emote_renderer = crate::ui::emote::EmoteRenderer::from_runtime();
-    let parsed_rows: Vec<(
-        &str,
-        &str,
-        bool,
-        &str,
-        std::collections::HashMap<String, String>,
-        Option<String>,
-    )> = merged
+    let parsed_rows: Vec<SnapshotDanmakuRow<'_>> = merged
         .iter()
         .map(|item| {
             let timeline = item["timeline"].as_str().unwrap_or("-");
@@ -779,14 +781,21 @@ pub(crate) fn handle_live_danmaku(room: String, limit: u32) -> Result<()> {
             let is_admin = item["isadmin"].as_i64().unwrap_or(0) == 1;
             let emotes = crate::live::ws::extract_live_emots_map(&item["emots"]);
             let sticker_url = crate::live::ws::extract_live_sticker_url(&item["emoticon"]);
-            (timeline, nickname, is_admin, text, emotes, sticker_url)
+            SnapshotDanmakuRow {
+                timeline,
+                nickname,
+                is_admin,
+                text,
+                emotes,
+                sticker_url,
+            }
         })
         .collect();
 
     emote_renderer.prefetch_page(
         parsed_rows
             .iter()
-            .map(|(_, _, _, text, emotes, sticker)| (*text, emotes, sticker.as_deref())),
+            .map(|r| (r.text, &r.emotes, r.sticker_url.as_deref())),
     );
 
     let cols = [
@@ -796,16 +805,16 @@ pub(crate) fn handle_live_danmaku(room: String, limit: u32) -> Result<()> {
     ];
     let rows: Vec<Vec<Cell>> = parsed_rows
         .into_iter()
-        .map(|(timeline, nickname, is_admin, text, emotes, sticker_url)| {
-            let name_cell = if is_admin {
-                Cell::pink(format!("[房管] {nickname}"))
+        .map(|r| {
+            let name_cell = if r.is_admin {
+                Cell::pink(format!("[房管] {}", r.nickname))
             } else {
-                Cell::cyan(nickname)
+                Cell::cyan(r.nickname)
             };
-            let text_cell = Cell::plain(text)
-                .with_emotes(emotes)
-                .with_sticker(sticker_url);
-            vec![Cell::muted(timeline), name_cell, text_cell]
+            let text_cell = Cell::plain(r.text)
+                .with_emotes(r.emotes)
+                .with_sticker(r.sticker_url);
+            vec![Cell::muted(r.timeline), name_cell, text_cell]
         })
         .collect();
     print_table_with_emotes(&cols, &rows, Some(&emote_renderer));

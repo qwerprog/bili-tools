@@ -1071,3 +1071,56 @@ fn t3_18_completions_quiet_json_install_and_12_module_sync() {
         );
     }
 }
+
+#[test]
+fn t3_19_emote_flag_isolates_json_and_non_tty_pipes_strictly() {
+    let server = MockBiliServer::start();
+    let env = TestEnv::new()
+        .with_server(&server)
+        .with_valid_cookies()
+        .with_no_color(false);
+
+    // 即使在模拟 Kitty/Foot 环境下显式传 --emote=sixel / --emote=kitty / --emote=iterm，
+    // 只要开启 --json 或 stdout 非 TTY（管道），绝不能输出任何图形或 ANSI 转义，且不能触发 /x/emote/package
+    for mode in ["auto", "sixel", "kitty", "iterm", "text", "off"] {
+        server.reset_requests();
+
+        let json_out = env.run_bt_env(
+            &["--json", "--emote", mode, "video", "comments", "BV1uJ411r7hL"],
+            &[("TERM", "foot"), ("KITTY_WINDOW_ID", "1")],
+        );
+        json_out.assert_no_ansi();
+        let data = json_out.assert_json_ok();
+        assert!(data["replies"].is_array());
+        assert!(!json_out.stdout.contains("\x1bP"));
+        assert!(!json_out.stdout.contains("\x1b_G"));
+        assert!(!json_out.stdout.contains("\x1b]1337"));
+
+        let pipe_out = env.run_bt_env(
+            &["--emote", mode, "video", "comments", "BV1uJ411r7hL"],
+            &[("TERM", "foot"), ("KITTY_WINDOW_ID", "1")],
+        );
+        pipe_out.assert_exit(0).assert_no_ansi();
+        assert!(!pipe_out.stdout.contains("\x1bP"));
+        assert!(!pipe_out.stdout.contains("\x1b_G"));
+        assert!(!pipe_out.stdout.contains("\x1b]1337"));
+
+        let live_pipe = env.run_bt_env(
+            &["--emote", mode, "live", "danmaku", "76"],
+            &[("TERM", "foot"), ("KITTY_WINDOW_ID", "1")],
+        );
+        live_pipe.assert_exit(0).assert_no_ansi();
+
+        let dyn_pipe = env.run_bt_env(
+            &["--emote", mode, "feed"],
+            &[("TERM", "foot"), ("KITTY_WINDOW_ID", "1")],
+        );
+        dyn_pipe.assert_exit(0).assert_no_ansi();
+
+        // --json 与非 TTY 管道下绝不发起免登录表情索引网络请求
+        assert!(
+            !server.requests().iter().any(|r| r.path == "/x/emote/package"),
+            "non-TTY / JSON mode ({mode}) must not hit /x/emote/package"
+        );
+    }
+}

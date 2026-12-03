@@ -3,6 +3,7 @@ use crate::auth::cookies::Cookies;
 use crate::error::{BiliLiveError, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
 
 fn deserialize_null_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
 where
@@ -71,6 +72,14 @@ pub struct ReplyPicture {
     pub img_height: u32,
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ReplyEmote {
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub url: String,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ReplyContent {
     #[serde(default)]
@@ -81,6 +90,9 @@ pub struct ReplyContent {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub pictures: Vec<ReplyPicture>,
+    /// B 站评论接口返回的 `[表情名] -> PNG URL` 映射；仅用于终端内联渲染，序列化 JSON 时跳过以保持精简
+    #[serde(default, deserialize_with = "deserialize_null_default", skip_serializing)]
+    pub emote: HashMap<String, ReplyEmote>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -225,6 +237,22 @@ impl ReplyItem {
     pub fn clean_message(&self) -> String {
         crate::utils::string::unescape_html_entities(self.content.message.trim())
     }
+
+    /// 提取本条评论 `content.emote` 中的 `[表情名] -> PNG URL` 映射
+    pub fn emote_map(&self) -> HashMap<String, String> {
+        let mut map = HashMap::with_capacity(self.content.emote.len());
+        for (key, em) in &self.content.emote {
+            let name = if em.text.trim().is_empty() {
+                key.as_str()
+            } else {
+                em.text.as_str()
+            };
+            if !name.is_empty() {
+                map.insert(name.to_string(), em.url.trim().to_string());
+            }
+        }
+        map
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -275,6 +303,24 @@ impl CommentPageData {
             .or_else(|| self.top.as_ref().and_then(|t| t.upper.as_deref()))
             .or_else(|| self.top.as_ref().and_then(|t| t.admin.as_deref()))
             .filter(|r| r.rpid > 0)
+    }
+
+    /// 收集当前评论页（含置顶评论与内嵌楼中楼）所有消息与表情映射，供整页并发预取使用
+    pub fn collect_emote_prefetch_entries(&self) -> Vec<(String, HashMap<String, String>)> {
+        let mut entries = Vec::new();
+        let mut push_reply = |r: &ReplyItem| {
+            entries.push((r.clean_message(), r.emote_map()));
+            for sub in &r.replies {
+                entries.push((sub.clean_message(), sub.emote_map()));
+            }
+        };
+        if let Some(pinned) = self.pinned_reply() {
+            push_reply(pinned);
+        }
+        for r in &self.replies {
+            push_reply(r);
+        }
+        entries
     }
 }
 
@@ -357,6 +403,17 @@ pub struct SubReplyPageData {
 impl SubReplyPageData {
     pub fn upper_mid(&self) -> Option<i64> {
         self.upper.as_ref().map(|u| u.mid).filter(|&m| m > 0)
+    }
+
+    pub fn collect_emote_prefetch_entries(&self) -> Vec<(String, HashMap<String, String>)> {
+        let mut entries = Vec::with_capacity(self.replies.len() + 1);
+        if let Some(ref root) = self.root {
+            entries.push((root.clean_message(), root.emote_map()));
+        }
+        for r in &self.replies {
+            entries.push((r.clean_message(), r.emote_map()));
+        }
+        entries
     }
 }
 
