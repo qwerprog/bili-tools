@@ -232,7 +232,7 @@ impl EmoteStore {
         *self.cell.read().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// 终端窗口/字号缩放时更新 Sixel 单元格像素尺寸；若尺寸发生变化则清空内存编码缓存并返回 `true`
+    /// 终端窗口/字号缩放时更新 Sixel 单元格像素尺寸；若尺寸发生变化则原子清空内存编码缓存并返回 `true`
     pub fn refresh_cell_size(&self, new_cell: CellPixelSize) -> bool {
         if self.protocol != EmoteProtocol::Sixel {
             return false;
@@ -242,7 +242,8 @@ impl EmoteStore {
             return false;
         }
         *cell_guard = new_cell;
-        drop(cell_guard);
+        // 保持 cell 写锁覆盖 encoded_mem.clear()，与 insert_encoded_mem_if_cell_matches 的
+        // cell 读锁 -> encoded_mem 写锁顺序配合，杜绝并发写入旧尺寸序列污染新缓存
         self.encoded_mem
             .write()
             .unwrap_or_else(|e| e.into_inner())
@@ -250,12 +251,9 @@ impl EmoteStore {
         true
     }
 
-    fn proto_cache_subdir(&self) -> Option<String> {
+    fn proto_cache_subdir(&self, cell: CellPixelSize) -> Option<String> {
         match self.protocol {
-            EmoteProtocol::Sixel => {
-                let cell = self.cell_size();
-                Some(format!("sixel_v2_{}x{}", cell.cell_w, cell.cell_h))
-            }
+            EmoteProtocol::Sixel => Some(format!("sixel_v2_{}x{}", cell.cell_w, cell.cell_h)),
             EmoteProtocol::Kitty => Some("kitty_v1".to_string()),
             EmoteProtocol::ITerm2 => Some("iterm2_v1".to_string()),
             EmoteProtocol::Text | EmoteProtocol::Plain => None,
@@ -268,8 +266,8 @@ impl EmoteStore {
             .map(|root| root.join("raw").join(format!("{url_hash}.png")))
     }
 
-    fn encoded_cache_path(&self, url_hash: &str) -> Option<PathBuf> {
-        let subdir = self.proto_cache_subdir()?;
+    fn encoded_cache_path(&self, url_hash: &str, cell: CellPixelSize) -> Option<PathBuf> {
+        let subdir = self.proto_cache_subdir(cell)?;
         self.cache_dir
             .as_ref()
             .map(|root| root.join("encoded").join(subdir).join(format!("{url_hash}.seq")))
@@ -281,13 +279,72 @@ impl EmoteStore {
             .map(|root| root.join(INDEX_CACHE_FILENAME))
     }
 
-    fn encode_for_protocol(&self, png_bytes: &[u8]) -> Option<String> {
+    fn encode_for_protocol(&self, png_bytes: &[u8], cell: CellPixelSize) -> Option<String> {
         match self.protocol {
-            EmoteProtocol::Sixel => encode_sixel_inline(png_bytes, self.cell_size()),
+            EmoteProtocol::Sixel => encode_sixel_inline(png_bytes, cell),
             EmoteProtocol::Kitty => encode_kitty_inline(png_bytes),
             EmoteProtocol::ITerm2 => encode_iterm2_inline(png_bytes),
             EmoteProtocol::Text | EmoteProtocol::Plain => None,
         }
+    }
+
+    /// 仅在当前单元格尺寸仍与编码时快照的 `expected_cell` 一致时写入内存缓存，
+    /// 避免后台线程并发缩放期间把旧尺寸序列写回新尺寸的 `encoded_mem`。
+    fn insert_encoded_mem_if_cell_matches(
+        &self,
+        url: String,
+        value: Option<String>,
+        expected_cell: CellPixelSize,
+    ) -> bool {
+        let cell_guard = self.cell.read().unwrap_or_else(|e| e.into_inner());
+        if self.protocol == EmoteProtocol::Sixel && *cell_guard != expected_cell {
+            return false;
+        }
+        self.encoded_mem
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(url, value);
+        true
+    }
+
+    fn encode_and_cache_raw(
+        &self,
+        url: String,
+        url_hash: &str,
+        raw_bytes: &[u8],
+        cell: CellPixelSize,
+    ) -> Option<String> {
+        let encoded = self.encode_for_protocol(raw_bytes, cell);
+        if let Some(ref seq) = encoded
+            && let Some(enc_path) = self.encoded_cache_path(url_hash, cell)
+        {
+            let _ = write_atomic(&enc_path, seq.as_bytes());
+        }
+        self.insert_encoded_mem_if_cell_matches(url, encoded.clone(), cell);
+        encoded
+    }
+
+    fn load_or_transcode_from_disk(&self, url: &str, cell: CellPixelSize) -> Option<String> {
+        let hash = url_sha256_hex(url);
+
+        // 1. 优先命中已按当前协议与单元格尺寸编码好的磁盘序列缓存
+        if let Some(enc_path) = self.encoded_cache_path(&hash, cell)
+            && let Ok(seq) = fs::read_to_string(&enc_path)
+            && !seq.is_empty()
+        {
+            self.insert_encoded_mem_if_cell_matches(url.to_string(), Some(seq.clone()), cell);
+            return Some(seq);
+        }
+
+        // 2. 若命中原图缓存，进程内纯代码转码并回写同一快照尺寸的编码缓存
+        if let Some(raw_path) = self.raw_cache_path(&hash)
+            && let Ok(raw_bytes) = fs::read(&raw_path)
+            && !raw_bytes.is_empty()
+        {
+            return self.encode_and_cache_raw(url.to_string(), &hash, &raw_bytes, cell);
+        }
+
+        None
     }
 
     /// 纯内存查询（零磁盘 I/O、零转码、零哈希；专供 TUI 主线程渲染热路径使用）
@@ -319,39 +376,8 @@ impl EmoteStore {
             return entry.clone();
         }
 
-        let hash = url_sha256_hex(&url);
-
-        // 1. 优先命中已按当前协议与单元格尺寸编码好的磁盘序列缓存
-        if let Some(enc_path) = self.encoded_cache_path(&hash)
-            && let Ok(seq) = fs::read_to_string(&enc_path)
-            && !seq.is_empty()
-        {
-            self.encoded_mem
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(url, Some(seq.clone()));
-            return Some(seq);
-        }
-
-        // 2. 若命中原图缓存，进程内纯代码转码并回写编码缓存
-        if let Some(raw_path) = self.raw_cache_path(&hash)
-            && let Ok(raw_bytes) = fs::read(&raw_path)
-            && !raw_bytes.is_empty()
-        {
-            let encoded = self.encode_for_protocol(&raw_bytes);
-            if let Some(ref seq) = encoded
-                && let Some(enc_path) = self.encoded_cache_path(&hash)
-            {
-                let _ = write_atomic(&enc_path, seq.as_bytes());
-            }
-            self.encoded_mem
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(url, encoded.clone());
-            return encoded;
-        }
-
-        None
+        let cell = self.cell_size();
+        self.load_or_transcode_from_disk(&url, cell)
     }
 
     /// 检查该 URL 是否已在内存缓存（成功或已记录失败，避免 TUI 重复派发后台下载）
@@ -377,11 +403,9 @@ impl EmoteStore {
         if self.is_known_in_memory(&url) {
             return None;
         }
+        let cell = self.cell_size();
         if !self.allow_network {
-            self.encoded_mem
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(url, None);
+            self.insert_encoded_mem_if_cell_matches(url, None, cell);
             return None;
         }
 
@@ -389,10 +413,7 @@ impl EmoteStore {
         let raw_bytes = match download_image_bytes(&url) {
             Some(b) => b,
             None => {
-                self.encoded_mem
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(url, None);
+                self.insert_encoded_mem_if_cell_matches(url, None, cell);
                 return None;
             }
         };
@@ -401,17 +422,9 @@ impl EmoteStore {
             let _ = write_atomic(&raw_path, &raw_bytes);
         }
 
-        let encoded = self.encode_for_protocol(&raw_bytes);
-        if let Some(ref seq) = encoded
-            && let Some(enc_path) = self.encoded_cache_path(&hash)
-        {
-            let _ = write_atomic(&enc_path, seq.as_bytes());
-        }
-        self.encoded_mem
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(url, encoded.clone());
-        encoded
+        // 网络下载可能耗时，编码前重新快照当前单元格尺寸，确保编码结果与磁盘/内存键严格一致
+        let encode_cell = self.cell_size();
+        self.encode_and_cache_raw(url, &hash, &raw_bytes, encode_cell)
     }
 
     /// 并发预取一批未进入内存缓存的表情 URL（磁盘读取/转码与网络下载均并行，最多 8 并发）。
@@ -999,5 +1012,191 @@ mod tests {
         assert!(store.prefetch_urls([url]));
         let seq_28 = store.get_memory_sequence(url).unwrap();
         assert!(seq_28.contains("\"1;1;28;28"));
+    }
+
+    #[test]
+    fn stale_cell_snapshot_does_not_poison_new_disk_cache_or_memory_after_resize() {
+        let dir = tempfile::tempdir().unwrap();
+        let old_cell = CellPixelSize {
+            cell_w: 10,
+            cell_h: 20,
+        };
+        let new_cell = CellPixelSize {
+            cell_w: 14,
+            cell_h: 28,
+        };
+        let png = make_test_png(48, 48);
+        let url_a = "https://example.com/resize_race_a.png";
+        let url_b = "https://example.com/resize_race_b.png";
+        let hash_a = url_sha256_hex(url_a);
+        let hash_b = url_sha256_hex(url_b);
+
+        let store = EmoteStore::new(
+            Some(dir.path().to_path_buf()),
+            EmoteProtocol::Sixel,
+            old_cell,
+            false,
+        );
+        store.seed_raw_png(url_a, &png);
+        store.seed_raw_png(url_b, &png);
+
+        // 先生成 url_a 在旧尺寸下的磁盘编码缓存
+        let seq_a_old = store
+            .get_cached_sequence(url_a)
+            .expect("old cell should encode url_a");
+        assert!(seq_a_old.contains("\"1;1;20;20"));
+
+        // 模拟终端字号缩放事件到达
+        assert!(store.refresh_cell_size(new_cell));
+        assert!(store.get_memory_sequence(url_a).is_none());
+
+        // 模拟后台线程仍持有旧快照 old_cell 完成磁盘命中读取与 raw 转码
+        let stale_hit_a = store
+            .load_or_transcode_from_disk(url_a, old_cell)
+            .expect("stale disk lookup returns old seq");
+        assert!(stale_hit_a.contains("\"1;1;20;20"));
+        let stale_enc_b = store
+            .encode_and_cache_raw(url_b.to_string(), &hash_b, &png, old_cell)
+            .expect("stale raw encode returns old seq");
+        assert!(stale_enc_b.contains("\"1;1;20;20"));
+
+        // 严禁污染新尺寸的磁盘缓存目录与内存缓存
+        let new_dir = dir.path().join("encoded").join("sixel_v2_14x28");
+        assert!(
+            !new_dir.join(format!("{hash_a}.seq")).exists(),
+            "stale cell snapshot must not write into new cell disk dir"
+        );
+        assert!(
+            !new_dir.join(format!("{hash_b}.seq")).exists(),
+            "stale raw encode must not write into new cell disk dir"
+        );
+        let old_dir = dir.path().join("encoded").join("sixel_v2_10x20");
+        assert!(
+            fs::read_to_string(old_dir.join(format!("{hash_b}.seq")))
+                .unwrap()
+                .contains("\"1;1;20;20")
+        );
+        assert!(store.get_memory_sequence(url_a).is_none());
+        assert!(store.get_memory_sequence(url_b).is_none());
+        assert!(!store.is_known_in_memory(url_a));
+        assert!(!store.is_known_in_memory(url_b));
+        assert!(!store.insert_encoded_mem_if_cell_matches(url_b.to_string(), None, old_cell));
+        assert!(!store.is_known_in_memory(url_b));
+
+        // 随后正常查询应按新尺寸重编并写入新尺寸目录和内存
+        let seq_a_new = store
+            .get_cached_sequence(url_a)
+            .expect("new cell should re-encode url_a");
+        let seq_b_new = store
+            .get_cached_sequence(url_b)
+            .expect("new cell should re-encode url_b");
+        assert!(seq_a_new.contains("\"1;1;28;28"));
+        assert!(seq_b_new.contains("\"1;1;28;28"));
+        assert_eq!(store.get_memory_sequence(url_a), Some(seq_a_new.clone()));
+        assert_eq!(store.get_memory_sequence(url_b), Some(seq_b_new.clone()));
+        assert!(
+            fs::read_to_string(new_dir.join(format!("{hash_a}.seq")))
+                .unwrap()
+                .contains("\"1;1;28;28")
+        );
+        assert!(
+            fs::read_to_string(new_dir.join(format!("{hash_b}.seq")))
+                .unwrap()
+                .contains("\"1;1;28;28")
+        );
+    }
+
+    #[test]
+    fn concurrent_resize_and_prefetch_never_poisons_disk_or_memory_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let sizes = [
+            CellPixelSize {
+                cell_w: 10,
+                cell_h: 20,
+            },
+            CellPixelSize {
+                cell_w: 12,
+                cell_h: 24,
+            },
+            CellPixelSize {
+                cell_w: 14,
+                cell_h: 28,
+            },
+            CellPixelSize {
+                cell_w: 16,
+                cell_h: 32,
+            },
+        ];
+        let store = Arc::new(EmoteStore::new(
+            Some(dir.path().to_path_buf()),
+            EmoteProtocol::Sixel,
+            sizes[0],
+            false,
+        ));
+        let png = make_test_png(48, 48);
+        let urls: Vec<String> = (0..4)
+            .map(|i| format!("https://example.com/concurrent_resize_{i}.png"))
+            .collect();
+        for u in &urls {
+            store.seed_raw_png(u, &png);
+        }
+
+        std::thread::scope(|s| {
+            let store_resizer = Arc::clone(&store);
+            s.spawn(move || {
+                for step in 0..40 {
+                    let next = sizes[(step + 1) % sizes.len()];
+                    let _ = store_resizer.refresh_cell_size(next);
+                    std::thread::yield_now();
+                }
+            });
+
+            for worker in 0..4 {
+                let store_w = Arc::clone(&store);
+                let urls_ref = &urls;
+                s.spawn(move || {
+                    for iter in 0..30 {
+                        let url = &urls_ref[(worker + iter) % urls_ref.len()];
+                        let _ = store_w.fetch_and_encode_one(url);
+                        let _ = store_w.get_cached_sequence(url);
+                    }
+                });
+            }
+        });
+
+        // 1. 磁盘上每个尺寸子目录中的所有序列必须严格匹配该目录声明的像素尺寸
+        let encoded_root = dir.path().join("encoded");
+        if let Ok(entries) = fs::read_dir(&encoded_root) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                let Some(dims) = name.strip_prefix("sixel_v2_") else {
+                    continue;
+                };
+                let (w_str, h_str) = dims.split_once('x').unwrap();
+                let expected_px: u32 = (w_str.parse::<u32>().unwrap() * 2)
+                    .min(h_str.parse::<u32>().unwrap());
+                let expected_hdr = format!("\"1;1;{expected_px};{expected_px}");
+                for file in fs::read_dir(entry.path()).unwrap().flatten() {
+                    let content = fs::read_to_string(file.path()).unwrap();
+                    assert!(
+                        content.contains(&expected_hdr),
+                        "disk cache {name} poisoned with mismatched sequence: {content:?}"
+                    );
+                }
+            }
+        }
+
+        // 2. 内存中残留的任意序列必须严格匹配最终的 cell_size()
+        let final_cell = store.cell_size();
+        let expected_mem_px = (final_cell.cell_w as u32 * 2).min(final_cell.cell_h as u32);
+        let expected_mem_hdr = format!("\"1;1;{expected_mem_px};{expected_mem_px}");
+        for u in &urls {
+            if let Some(seq) = store.get_memory_sequence(u) {
+                assert!(
+                    seq.contains(&expected_mem_hdr),
+                    "encoded_mem for {u} poisoned after resize: final_cell={final_cell:?}, seq={seq:?}"
+                );
+            }
+        }
     }
 }

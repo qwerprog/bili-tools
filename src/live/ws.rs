@@ -431,16 +431,32 @@ pub fn extract_live_emots_map(val: &Value) -> HashMap<String, String> {
     let Some(obj) = val.as_object() else {
         return map;
     };
-    for (key, entry) in obj {
-        let name = entry["emoji"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .unwrap_or(key);
+    let mut insert_prefer_non_empty = |name: &str, url: &str| {
         if name.is_empty() {
+            return;
+        }
+        match map.get_mut(name) {
+            Some(existing) => {
+                if existing.is_empty() && !url.is_empty() {
+                    *existing = url.to_string();
+                }
+            }
+            None => {
+                map.insert(name.to_string(), url.to_string());
+            }
+        }
+    };
+    for (key, entry) in obj {
+        if !entry.is_object() {
             continue;
         }
-        let url = entry["url"].as_str().unwrap_or("").trim().to_string();
-        map.insert(name.to_string(), url);
+        let key_name = key.trim();
+        let emoji_name = entry["emoji"].as_str().map(str::trim).unwrap_or("");
+        let url = entry["url"].as_str().unwrap_or("").trim();
+        insert_prefer_non_empty(key_name, url);
+        if emoji_name != key_name {
+            insert_prefer_non_empty(emoji_name, url);
+        }
     }
     map
 }
@@ -1181,5 +1197,66 @@ mod tests {
             }
             _ => panic!("expected Danmaku"),
         }
+    }
+
+    #[test]
+    fn extract_live_emots_map_preserves_key_and_trimmed_emoji_preferring_non_empty_url() {
+        let val = serde_json::json!({
+            "[打call]": {
+                "emoji": " [星瞳_打call] ",
+                "url": " https://i0.hdslb.com/bfs/live/call.png "
+            },
+            " [赞] ": {
+                "emoji": "   ",
+                "url": "https://i0.hdslb.com/bfs/live/zan.png"
+            },
+            "[空优先被覆盖]": {
+                "emoji": "[空优先被覆盖]",
+                "url": ""
+            },
+            "[别名带图]": {
+                "emoji": "[空优先被覆盖]",
+                "url": "https://i0.hdslb.com/bfs/live/filled.png"
+            },
+            "[有图不被覆盖]": {
+                "emoji": "[有图不被覆盖]",
+                "url": "https://i0.hdslb.com/bfs/live/keep.png"
+            },
+            "[别名无图]": {
+                "emoji": "[有图不被覆盖]",
+                "url": ""
+            },
+            "[畸形空节点]": null
+        });
+
+        let map = extract_live_emots_map(&val);
+
+        // key 与去空白后的 emoji 均保留
+        assert_eq!(
+            map.get("[打call]").map(String::as_str),
+            Some("https://i0.hdslb.com/bfs/live/call.png")
+        );
+        assert_eq!(
+            map.get("[星瞳_打call]").map(String::as_str),
+            Some("https://i0.hdslb.com/bfs/live/call.png")
+        );
+        // 含首尾空白的 key 与纯空白 emoji 正确归一化
+        assert_eq!(
+            map.get("[赞]").map(String::as_str),
+            Some("https://i0.hdslb.com/bfs/live/zan.png")
+        );
+        assert!(!map.contains_key(""));
+        assert!(!map.contains_key("   "));
+        // 非空 URL 双向优先，不被空 URL 覆盖
+        assert_eq!(
+            map.get("[空优先被覆盖]").map(String::as_str),
+            Some("https://i0.hdslb.com/bfs/live/filled.png")
+        );
+        assert_eq!(
+            map.get("[有图不被覆盖]").map(String::as_str),
+            Some("https://i0.hdslb.com/bfs/live/keep.png")
+        );
+        // 非对象节点不污染映射
+        assert!(!map.contains_key("[畸形空节点]"));
     }
 }
