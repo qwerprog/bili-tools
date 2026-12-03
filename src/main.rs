@@ -50,14 +50,14 @@ fn scan_raw_args(args: &[String]) -> RawArgsSummary {
             "--no-color" => {
                 summary.no_color = true;
             }
-            "-u" | "--cookie-file" => {
+            "-u" | "--cookie-file" | "--emote" => {
                 if let Some(next) = args.get(i + 1)
                     && !matches!(next.as_str(), "-h" | "--help" | "-V" | "--version")
                 {
                     i += 1;
                 }
             }
-            _ if arg.starts_with("--cookie-file=") => {}
+            _ if arg.starts_with("--cookie-file=") || arg.starts_with("--emote=") => {}
             _ if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 2 => {
                 let mut chars = arg[1..].chars();
                 while let Some(c) = chars.next() {
@@ -176,6 +176,7 @@ fn main() {
         cli.cookie_file.clone(),
     );
     cli::output::set_direct(cli.direct);
+    cli::output::set_emote_mode(cli.emote);
 
     // 监听 Ctrl+C 信号：优先通知业务循环优雅退栈并清理临时文件，同时安全恢复终端状态
     utils::interrupt::install_ctrlc_handler();
@@ -325,6 +326,20 @@ mod tests {
             RawArgsSummary {
                 quiet: true,
                 is_top_level_help: false,
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            scan_raw_args(&s(&["--emote=sixel", "--help"])),
+            RawArgsSummary {
+                is_top_level_help: true,
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            scan_raw_args(&s(&["--emote", "text", "help"])),
+            RawArgsSummary {
+                is_top_level_help: true,
                 ..Default::default()
             }
         );

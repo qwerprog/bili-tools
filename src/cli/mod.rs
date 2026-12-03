@@ -46,6 +46,7 @@ pub(crate) fn metadata_json_value() -> serde_json::Value {
             "-v/--verbose",
             "-y/--yes",
             "--no-color",
+            "--emote",
             "-u/--cookie-file",
             "-D/--direct"
         ]
@@ -138,6 +139,7 @@ mod tests {
             );
         }
         let flags = meta["global_flags"].as_array().unwrap();
-        assert_eq!(flags.len(), 7);
+        assert_eq!(flags.len(), 8);
+        assert!(flags.iter().any(|v| v.as_str() == Some("--emote")));
     }
 }

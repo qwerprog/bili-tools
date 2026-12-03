@@ -1,13 +1,15 @@
 use crate::error::Result;
+use crate::ui::emote::EmoteMode;
 use std::path::PathBuf;
 use std::sync::RwLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 static JSON_MODE: AtomicBool = AtomicBool::new(false);
 static QUIET: AtomicBool = AtomicBool::new(false);
 static YES_MODE: AtomicBool = AtomicBool::new(false);
 static NO_COLOR_MODE: AtomicBool = AtomicBool::new(false);
 static DIRECT_MODE: AtomicBool = AtomicBool::new(false);
+static EMOTE_MODE: AtomicU8 = AtomicU8::new(0);
 static COOKIE_FILE: RwLock<Option<PathBuf>> = RwLock::new(None);
 
 /// 初始化全局输出模式配置
@@ -37,6 +39,16 @@ pub fn set_direct(direct: bool) {
 /// 是否开启了 -D / --direct 国内直连模式
 pub fn is_direct() -> bool {
     DIRECT_MODE.load(Ordering::Relaxed)
+}
+
+/// 设置全局终端表情渲染模式 (--emote)
+pub fn set_emote_mode(mode: EmoteMode) {
+    EMOTE_MODE.store(mode.to_u8(), Ordering::Relaxed);
+}
+
+/// 获取全局终端表情渲染模式 (--emote)
+pub fn emote_mode() -> EmoteMode {
+    EmoteMode::from_u8(EMOTE_MODE.load(Ordering::Relaxed))
 }
 
 /// 是否开启了 --json 输出模式

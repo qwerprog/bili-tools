@@ -1,4 +1,5 @@
 use crate::api::upload::{StudioArchiveStatus, UploadLine};
+pub use crate::ui::emote::EmoteMode;
 use clap::builder::styling::{AnsiColor, Color as ClapColor, RgbColor, Styles};
 use clap::{Arg, ArgAction, Command, CommandFactory, Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
@@ -88,6 +89,10 @@ pub struct Cli {
     /// 禁用终端彩色输出 (等价于 NO_COLOR=1)
     #[arg(long, global = true)]
     pub no_color: bool,
+
+    /// 终端内联表情渲染模式 (auto/sixel/kitty/iterm/text/off；--json 或非 TTY 管道下自动输出纯文本)
+    #[arg(long, global = true, value_enum, default_value_t = EmoteMode::Auto, value_name = "MODE")]
+    pub emote: EmoteMode,
 
     /// 指定自定义 Cookie 文件路径
     #[arg(short = 'u', long, global = true, value_name = "PATH")]
@@ -2608,5 +2613,29 @@ mod tests {
         check_recursive(&mut root, "bit", &mut visited);
         // 确认覆盖了全部一级、二级与三级子命令
         assert!(visited >= 50, "expected >= 50 commands, got {visited}");
+    }
+
+    #[test]
+    fn test_global_emote_flag_values_and_default() {
+        let def = Cli::try_parse_from(["bit", "live", "chat"]).unwrap();
+        assert_eq!(def.emote, EmoteMode::Auto);
+
+        for (raw, expected) in [
+            ("auto", EmoteMode::Auto),
+            ("sixel", EmoteMode::Sixel),
+            ("kitty", EmoteMode::Kitty),
+            ("iterm", EmoteMode::Iterm),
+            ("text", EmoteMode::Text),
+            ("off", EmoteMode::Off),
+        ] {
+            let cli = Cli::try_parse_from(["bit", "live", "chat", "--emote", raw]).unwrap();
+            assert_eq!(cli.emote, expected);
+            let cli_eq =
+                Cli::try_parse_from(["bit", &format!("--emote={raw}"), "video", "comments", "BV1xx"])
+                    .unwrap();
+            assert_eq!(cli_eq.emote, expected);
+        }
+
+        assert!(Cli::try_parse_from(["bit", "--emote=unknown", "live", "chat"]).is_err());
     }
 }

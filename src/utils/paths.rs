@@ -84,6 +84,31 @@ pub fn data_file(filename: &str) -> io::Result<PathBuf> {
     Ok(data_dir()?.join(filename))
 }
 
+/// 返回应用缓存根目录（支持 BT_CACHE_DIR 与 XDG_CACHE_HOME 覆盖；Linux 默认 ~/.cache/bit）
+pub fn cache_dir() -> io::Result<PathBuf> {
+    if let Some(custom) = std::env::var_os("BT_CACHE_DIR").filter(|v| !v.is_empty()) {
+        let path = PathBuf::from(custom);
+        fs::create_dir_all(&path)?;
+        return Ok(path);
+    }
+    let root = std::env::var_os("XDG_CACHE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(dirs::cache_dir)
+        .or_else(|| dirs::home_dir().map(|home| home.join(".cache")))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "无法确定缓存目录"))?;
+    let path = root.join("bit");
+    fs::create_dir_all(&path)?;
+    Ok(path)
+}
+
+/// 返回终端表情原图与编码序列缓存目录（如 ~/.cache/bit/emotes）
+pub fn emote_cache_dir() -> io::Result<PathBuf> {
+    let path = cache_dir()?.join("emotes");
+    fs::create_dir_all(&path)?;
+    Ok(path)
+}
+
 /// 临时文件在 Unix 上以 0600 创建，完整写入后替换目标，避免截断旧凭据。
 pub fn write_private(path: &Path, contents: &[u8]) -> io::Result<()> {
     let raw_parent = path
@@ -207,5 +232,32 @@ mod tests {
         let custom = PathBuf::from("/tmp/bt_custom_cookie_test.json");
         set_cookie_file_override(Some(custom.clone()));
         assert_eq!(cookies_path().unwrap(), custom);
+    }
+
+    #[test]
+    fn emote_cache_dir_respects_bt_cache_dir_override() {
+        let _lock = crate::api::client::TEST_ENV_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        struct Guard(Option<std::ffi::OsString>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                unsafe {
+                    match &self.0 {
+                        Some(v) => std::env::set_var("BT_CACHE_DIR", v),
+                        None => std::env::remove_var("BT_CACHE_DIR"),
+                    }
+                }
+            }
+        }
+        let _g = Guard(std::env::var_os("BT_CACHE_DIR"));
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("custom_cache");
+        unsafe {
+            std::env::set_var("BT_CACHE_DIR", &target);
+        }
+        let emotes = emote_cache_dir().unwrap();
+        assert_eq!(emotes, target.join("emotes"));
+        assert!(emotes.is_dir());
     }
 }

@@ -241,6 +241,10 @@ pub(crate) fn render_welcome_help(cols: usize, color: bool) -> String {
         ("-q, --quiet", "静默模式，隐藏装饰与过程提示信息"),
         ("-y, --yes", "自动确认交互式或危险操作"),
         ("--no-color", "禁用终端彩色输出（等价于 NO_COLOR=1）"),
+        (
+            "--emote <MODE>",
+            "终端内联表情模式（auto/sixel/kitty/iterm/text/off）",
+        ),
         ("-u, --cookie-file <PATH>", "指定自定义 Cookie 文件路径"),
         ("-h, --help", "显示帮助信息（支持子命令，如 `bit live -h`）"),
         ("-V, --version", "显示当前版本号"),
