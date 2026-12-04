@@ -258,17 +258,31 @@ impl ReplyItem {
         crate::utils::string::unescape_html_entities(self.content.message.trim())
     }
 
-    /// 提取本条评论 `content.emote` 中的 `[表情名] -> PNG URL` 映射
+    /// 提取本条评论 `content.emote` 中的 `[表情名] -> PNG URL` 映射（保留去空白后的键与 `text` 别名，且非空 URL 优先）
     pub fn emote_map(&self) -> HashMap<String, String> {
-        let mut map = HashMap::with_capacity(self.content.emote.len());
-        for (key, em) in &self.content.emote {
-            let url = em.url.trim().to_string();
-            let text = em.text.trim();
-            if !key.is_empty() {
-                map.insert(key.clone(), url.clone());
+        let mut map: HashMap<String, String> = HashMap::with_capacity(self.content.emote.len());
+        let mut insert_prefer_non_empty = |name: &str, url: &str| {
+            if name.is_empty() {
+                return;
             }
-            if !text.is_empty() && text != key {
-                map.entry(text.to_string()).or_insert(url);
+            match map.get_mut(name) {
+                Some(existing) => {
+                    if existing.is_empty() && !url.is_empty() {
+                        *existing = url.to_string();
+                    }
+                }
+                None => {
+                    map.insert(name.to_string(), url.to_string());
+                }
+            }
+        };
+        for (key, em) in &self.content.emote {
+            let key_name = key.trim();
+            let text_name = em.text.trim();
+            let url = em.url.trim();
+            insert_prefer_non_empty(key_name, url);
+            if text_name != key_name {
+                insert_prefer_non_empty(text_name, url);
             }
         }
         map
@@ -958,7 +972,8 @@ mod tests {
                         "message": "空字段兼容[doge]",
                         "emote": {
                             "[doge]": { "text": null, "url": null },
-                            "[笑哭]": { "text": " [笑哭] ", "url": " https://i0.hdslb.com/bfs/emote/x.png " },
+                            " [笑哭] ": { "text": " [别名_笑哭] ", "url": " https://i0.hdslb.com/bfs/emote/x.png " },
+                            "[别名_笑哭]": { "text": "[别名_笑哭]", "url": "" },
                             "[异常]": "not_an_object"
                         }
                     }
@@ -972,6 +987,10 @@ mod tests {
         assert_eq!(map.get("[doge]").map(String::as_str), Some(""));
         assert_eq!(
             map.get("[笑哭]").map(String::as_str),
+            Some("https://i0.hdslb.com/bfs/emote/x.png")
+        );
+        assert_eq!(
+            map.get("[别名_笑哭]").map(String::as_str),
             Some("https://i0.hdslb.com/bfs/emote/x.png")
         );
         assert!(!map.contains_key("[异常]"));

@@ -698,6 +698,15 @@ struct PendingSelfEcho {
     updated_at: Instant,
     ws_seen: bool,
     http_done: bool,
+    local_feed_id: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WsSelfEchoDecision {
+    /// WS 广播尚未被本地回显覆盖，应直接插入展示
+    Display,
+    /// 已被本地回显覆盖，跳过重复插入；携带对应本地条目 ID 供精确回填表情与贴纸
+    SkipLocalEcho { local_feed_id: Option<u64> },
 }
 
 /// 协调本地弹幕回显与 WebSocket `is_self` 广播的竞态，无论 HTTP 先返回还是 WS 先到达都只显示一次
@@ -726,6 +735,7 @@ impl SelfEchoTracker {
             updated_at: now,
             ws_seen: false,
             http_done: false,
+            local_feed_id: None,
         });
     }
 
@@ -742,6 +752,14 @@ impl SelfEchoTracker {
             return true;
         }
         true
+    }
+
+    /// 将本地回显插入 `feed` 后分配的唯一 `feed_id` 绑定到对应 `send_id`，
+    /// 确保稍后 WS `is_self` 广播去重时严格按 FIFO 回填到对应的本地回显条目。
+    fn bind_local_feed_id(&mut self, send_id: u64, feed_id: u64) {
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.send_id == send_id) {
+            entry.local_feed_id = Some(feed_id);
+        }
     }
 
     fn on_http_err(&mut self, send_id: u64) {
@@ -767,16 +785,18 @@ impl SelfEchoTracker {
         }
     }
 
-    /// 收到 WS `is_self` 广播：返回 true 表示展示此条 WS 事件，false 表示已被本地回显覆盖
-    fn on_ws_self_danmaku(&mut self, text: &str, now: Instant) -> bool {
+    /// 收到 WS `is_self` 广播：返回 `Display` 表示正常展示，返回 `SkipLocalEcho` 表示已被本地回显覆盖
+    fn on_ws_self_danmaku_decision(&mut self, text: &str, now: Instant) -> WsSelfEchoDecision {
         self.purge_expired(now);
         if let Some(pos) = self
             .entries
             .iter()
             .position(|e| e.text == text && e.http_done && !e.ws_seen)
         {
-            self.entries.remove(pos);
-            return false;
+            let removed = self.entries.remove(pos);
+            return WsSelfEchoDecision::SkipLocalEcho {
+                local_feed_id: removed.and_then(|e| e.local_feed_id),
+            };
         }
         if let Some(pos) = self
             .entries
@@ -785,9 +805,17 @@ impl SelfEchoTracker {
         {
             self.entries[pos].ws_seen = true;
             self.entries[pos].updated_at = now;
-            return true;
+            return WsSelfEchoDecision::Display;
         }
-        true
+        WsSelfEchoDecision::Display
+    }
+
+    #[cfg(test)]
+    fn on_ws_self_danmaku(&mut self, text: &str, now: Instant) -> bool {
+        matches!(
+            self.on_ws_self_danmaku_decision(text, now),
+            WsSelfEchoDecision::Display
+        )
     }
 }
 
@@ -1440,15 +1468,17 @@ pub fn run_live_chat_tui(
                             );
                         }
                         // 协调本地回显与 WS 广播竞态：若本地已回显则跳过重复，但回填服务端下发的房间专属表情/贴纸并触发预取
-                        if is_self && !self_echo_tracker.on_ws_self_danmaku(&text, Instant::now()) {
-                            if backfill_self_echo_emotes(
+                        if is_self
+                            && try_dedup_ws_self_danmaku(
+                                &mut self_echo_tracker,
                                 &mut feed,
                                 &text,
                                 &emotes,
                                 sticker_url.as_deref(),
-                            ) {
-                                queue_emote_prefetch(&text, &emotes, sticker_url.as_deref());
-                            }
+                                Instant::now(),
+                                queue_emote_prefetch,
+                            )
+                        {
                             continue;
                         }
                         queue_emote_prefetch(&text, &emotes, sticker_url.as_deref());
@@ -1621,7 +1651,7 @@ pub fn run_live_chat_tui(
                     if self_echo_tracker.on_http_done(send_id, Instant::now()) {
                         let empty_emotes = HashMap::new();
                         queue_emote_prefetch(&text, &empty_emotes, None);
-                        push_feed(
+                        let local_feed_id = push_feed(
                             &mut feed,
                             &mut next_feed_id,
                             now_hhmmss(),
@@ -1644,6 +1674,7 @@ pub fn run_live_chat_tui(
                             false,
                             &mut unread_below,
                         );
+                        self_echo_tracker.bind_local_feed_id(send_id, local_feed_id);
                     }
                     scroll_offset = 0;
                     unread_below = 0;
@@ -2421,7 +2452,7 @@ fn push_feed(
     kind: FeedItemKind,
     is_scrolled: bool,
     unread_below: &mut usize,
-) {
+) -> u64 {
     if feed.len() >= MAX_CHAT_ITEMS {
         feed.pop_front();
     }
@@ -2431,64 +2462,126 @@ fn push_feed(
     if is_scrolled {
         *unread_below = unread_below.saturating_add(1);
     }
+    id
+}
+
+fn apply_emotes_and_sticker_backfill(
+    item: &mut FeedItem,
+    emotes: &HashMap<String, String>,
+    clean_sticker: Option<&str>,
+) -> bool {
+    let FeedItemKind::Danmaku {
+        is_self: true,
+        emotes: item_emotes,
+        sticker_url: item_sticker,
+        ..
+    } = &mut item.kind
+    else {
+        return false;
+    };
+    let needs_emote = emotes.iter().any(|(k, v)| {
+        let k_clean = k.trim();
+        if k_clean.is_empty() {
+            return false;
+        }
+        match item_emotes.get(k_clean) {
+            None => true,
+            Some(existing) => existing.trim().is_empty() && !v.trim().is_empty(),
+        }
+    });
+    let needs_sticker = clean_sticker.is_some()
+        && item_sticker
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty());
+    if !needs_emote && !needs_sticker {
+        return false;
+    }
+    for (k, v) in emotes {
+        let k_clean = k.trim();
+        if k_clean.is_empty() {
+            continue;
+        }
+        let v_clean = v.trim();
+        match item_emotes.get_mut(k_clean) {
+            Some(existing) if existing.trim().is_empty() && !v_clean.is_empty() => {
+                *existing = v_clean.to_string();
+            }
+            None => {
+                item_emotes.insert(k_clean.to_string(), v_clean.to_string());
+            }
+            _ => {}
+        }
+    }
+    if needs_sticker {
+        *item_sticker = clean_sticker.map(str::to_string);
+    }
+    true
 }
 
 /// 当 WS `is_self` 广播因本地回显去重被跳过时，将服务端携带的房间专属 `emotes` / `sticker_url`
-/// 回填到最近匹配的本地 `is_self` 弹幕条目，避免用户自己发送的房间专属表情或贴纸无法升级为内联图形。
+/// 回填到对应的本地 `is_self` 弹幕条目：
+/// - 优先按 `SelfEchoTracker` 绑定的精确 `local_feed_id` 命中（严格 FIFO，且原条目已被淘汰时绝不误改历史旧消息）
+/// - 仅在未绑定 `local_feed_id` 时回退到按文案匹配最近一条本地 `is_self` 条目
 fn backfill_self_echo_emotes(
     feed: &mut VecDeque<FeedItem>,
+    local_feed_id: Option<u64>,
     text: &str,
     emotes: &HashMap<String, String>,
     sticker_url: Option<&str>,
 ) -> bool {
     let clean_sticker = sticker_url.map(str::trim).filter(|s| !s.is_empty());
-    if emotes.is_empty() && clean_sticker.is_none() {
+    let has_valid_emote = emotes.keys().any(|k| !k.trim().is_empty());
+    if !has_valid_emote && clean_sticker.is_none() {
         return false;
     }
 
+    if let Some(target_id) = local_feed_id {
+        return feed
+            .iter_mut()
+            .rev()
+            .find(|item| item.id == target_id)
+            .is_some_and(|item| apply_emotes_and_sticker_backfill(item, emotes, clean_sticker));
+    }
+
     for item in feed.iter_mut().rev() {
-        let FeedItemKind::Danmaku {
-            is_self: true,
-            text: item_text,
-            emotes: item_emotes,
-            sticker_url: item_sticker,
-            ..
-        } = &mut item.kind
-        else {
-            continue;
-        };
-        if item_text != text {
-            continue;
+        let matches_text = matches!(
+            &item.kind,
+            FeedItemKind::Danmaku {
+                is_self: true,
+                text: item_text,
+                ..
+            } if item_text == text
+        );
+        if matches_text && apply_emotes_and_sticker_backfill(item, emotes, clean_sticker) {
+            return true;
         }
-        let needs_emote = emotes.iter().any(|(k, v)| match item_emotes.get(k) {
-            None => true,
-            Some(existing) => existing.trim().is_empty() && !v.trim().is_empty(),
-        });
-        let needs_sticker = clean_sticker.is_some()
-            && item_sticker
-                .as_deref()
-                .is_none_or(|s| s.trim().is_empty());
-        if !needs_emote && !needs_sticker {
-            continue;
-        }
-        for (k, v) in emotes {
-            match item_emotes.get_mut(k) {
-                Some(existing) if existing.trim().is_empty() && !v.trim().is_empty() => {
-                    *existing = v.clone();
-                }
-                None => {
-                    item_emotes.insert(k.clone(), v.clone());
-                }
-                _ => {}
-            }
-        }
-        if needs_sticker {
-            *item_sticker = clean_sticker.map(str::to_string);
-        }
-        return true;
     }
 
     false
+}
+
+/// 处理 WS `is_self` 弹幕去重：若已被本地回显覆盖，则回填服务端下发的房间专属表情/贴纸并触发预取，返回 `true` 表示跳过重复插入
+fn try_dedup_ws_self_danmaku<F>(
+    self_echo_tracker: &mut SelfEchoTracker,
+    feed: &mut VecDeque<FeedItem>,
+    text: &str,
+    emotes: &HashMap<String, String>,
+    sticker_url: Option<&str>,
+    now: Instant,
+    queue_emote_prefetch: F,
+) -> bool
+where
+    F: FnOnce(&str, &HashMap<String, String>, Option<&str>),
+{
+    match self_echo_tracker.on_ws_self_danmaku_decision(text, now) {
+        WsSelfEchoDecision::Display => false,
+        WsSelfEchoDecision::SkipLocalEcho { local_feed_id } => {
+            if backfill_self_echo_emotes(feed, local_feed_id, text, emotes, sticker_url) {
+                queue_emote_prefetch(text, emotes, sticker_url);
+            }
+            true
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4803,18 +4896,55 @@ mod tests {
             },
         };
 
-        // 1. Sixel 图形模式：非内联换行后第 2 行必须渲染缩进贴纸图形且不超宽
-        let mut sixel_lines = Vec::new();
-        render_feed_item_lines_with_emotes(&sticker_item, 28, false, &sixel_renderer, &mut sixel_lines);
-        assert_eq!(sixel_lines.len(), 2, "sticker-only item must render body line: {sixel_lines:?}");
-        assert!(sixel_lines[1].contains("\x1b[s\x1bP0;1;0q"));
-        for line in &sixel_lines {
+        // 0. Sixel 图形模式但贴纸尚未进入内存缓存：非内联换行后第 2 行应先降级渲染 [表情]，不漏绘
+        let uncached_store = Arc::new(EmoteStore::new(
+            Some(dir.path().to_path_buf()),
+            EmoteProtocol::Sixel,
+            CellPixelSize {
+                cell_w: 10,
+                cell_h: 20,
+            },
+            false,
+        ));
+        let uncached_sixel = EmoteRenderer::with_store(uncached_store);
+        let mut uncached_lines = Vec::new();
+        render_feed_item_lines_with_emotes(
+            &sticker_item,
+            28,
+            true,
+            &uncached_sixel,
+            &mut uncached_lines,
+        );
+        assert_eq!(uncached_lines.len(), 2);
+        assert!(uncached_lines[1].contains("[表情]"));
+        for line in &uncached_lines {
             assert!(display_width_ansi(line) <= 28);
+        }
+
+        // 1. Sixel 图形模式（无色与彩色）：非内联换行后第 2 行必须渲染缩进贴纸图形且不超宽
+        for use_color in [false, true] {
+            let mut sixel_lines = Vec::new();
+            render_feed_item_lines_with_emotes(
+                &sticker_item,
+                28,
+                use_color,
+                &sixel_renderer,
+                &mut sixel_lines,
+            );
+            assert_eq!(
+                sixel_lines.len(),
+                2,
+                "sticker-only item (use_color={use_color}) must render body line: {sixel_lines:?}"
+            );
+            assert!(sixel_lines[1].contains("\x1b[s\x1bP0;1;0q"));
+            for line in &sixel_lines {
+                assert!(display_width_ansi(line) <= 28);
+            }
         }
 
         // 2. Text 降级模式：非内联换行后第 2 行必须渲染 [表情] 降级文本
         let mut text_lines = Vec::new();
-        render_feed_item_lines_with_emotes(&sticker_item, 28, false, &text_renderer, &mut text_lines);
+        render_feed_item_lines_with_emotes(&sticker_item, 28, true, &text_renderer, &mut text_lines);
         assert_eq!(text_lines.len(), 2, "text fallback must render [表情] body line: {text_lines:?}");
         assert!(text_lines[1].contains("[表情]"));
         for line in &text_lines {
@@ -4880,11 +5010,14 @@ mod tests {
         let renderer = EmoteRenderer::with_store(Arc::clone(&store));
 
         let mut feed: VecDeque<FeedItem> = VecDeque::new();
-        // 其他观众发了同文案，回填时绝不能误改他人消息
-        feed.push_back(FeedItem {
-            id: 1,
-            time: "12:00:00".to_string(),
-            kind: FeedItemKind::Danmaku {
+        let mut next_feed_id = 1u64;
+        let mut unread = 0usize;
+        // 历史中已有他人同文案（id=1）和自己更早的一条未带图历史弹幕（id=2），均不得被后续绑定 ID 的回填误改
+        let other_id = push_feed(
+            &mut feed,
+            &mut next_feed_id,
+            "12:00:00".to_string(),
+            FeedItemKind::Danmaku {
                 uid: 2002,
                 uname: "其他观众".to_string(),
                 text: "打call[房间专属]".to_string(),
@@ -4900,91 +5033,148 @@ mod tests {
                 emotes: HashMap::new(),
                 sticker_url: None,
             },
-        });
+            false,
+            &mut unread,
+        );
+        let old_self_id = push_feed(
+            &mut feed,
+            &mut next_feed_id,
+            "11:50:00".to_string(),
+            FeedItemKind::Danmaku {
+                uid: 999,
+                uname: "我".to_string(),
+                text: "打call[房间专属]".to_string(),
+                medal: None,
+                guard_level: 0,
+                is_admin: false,
+                is_self: true,
+                color_rgb: 0xFFFFFF,
+                dmid: None,
+                reply_mid: None,
+                reply_uname: None,
+                mentions_self: false,
+                emotes: HashMap::new(),
+                sticker_url: None,
+            },
+            false,
+            &mut unread,
+        );
+        assert_eq!((other_id, old_self_id), (1, 2));
 
-        // 模拟本地连发两条相同弹幕，HTTP SendDone 先行回显（此时 emotes 为空）
+        // 模拟本地连发两条相同弹幕，HTTP SendDone 先行回显（此时 emotes 为空）并精确绑定 local_feed_id
         let mut tracker = SelfEchoTracker::default();
         let t0 = Instant::now();
         tracker.on_send_start(1, "打call[房间专属]".to_string(), t0);
         tracker.on_send_start(2, "打call[房间专属]".to_string(), t0);
         assert!(tracker.on_http_done(1, t0));
-        assert!(tracker.on_http_done(2, t0));
+        let first_echo_id = push_feed(
+            &mut feed,
+            &mut next_feed_id,
+            "12:00:01".to_string(),
+            FeedItemKind::Danmaku {
+                uid: 999,
+                uname: "我".to_string(),
+                text: "打call[房间专属]".to_string(),
+                medal: None,
+                guard_level: 0,
+                is_admin: false,
+                is_self: true,
+                color_rgb: 0xFFFFFF,
+                dmid: None,
+                reply_mid: None,
+                reply_uname: None,
+                mentions_self: false,
+                emotes: HashMap::new(),
+                sticker_url: None,
+            },
+            false,
+            &mut unread,
+        );
+        tracker.bind_local_feed_id(1, first_echo_id);
 
-        for id in [2u64, 3u64] {
-            feed.push_back(FeedItem {
-                id,
-                time: "12:00:01".to_string(),
-                kind: FeedItemKind::Danmaku {
-                    uid: 999,
-                    uname: "我".to_string(),
-                    text: "打call[房间专属]".to_string(),
-                    medal: None,
-                    guard_level: 0,
-                    is_admin: false,
-                    is_self: true,
-                    color_rgb: 0xFFFFFF,
-                    dmid: None,
-                    reply_mid: None,
-                    reply_uname: None,
-                    mentions_self: false,
-                    emotes: HashMap::new(),
-                    sticker_url: None,
-                },
-            });
-        }
+        assert!(tracker.on_http_done(2, t0));
+        let second_echo_id = push_feed(
+            &mut feed,
+            &mut next_feed_id,
+            "12:00:02".to_string(),
+            FeedItemKind::Danmaku {
+                uid: 999,
+                uname: "我".to_string(),
+                text: "打call[房间专属]".to_string(),
+                medal: None,
+                guard_level: 0,
+                is_admin: false,
+                is_self: true,
+                color_rgb: 0xFFFFFF,
+                dmid: None,
+                reply_mid: None,
+                reply_uname: None,
+                mentions_self: false,
+                emotes: HashMap::new(),
+                sticker_url: None,
+            },
+            false,
+            &mut unread,
+        );
+        tracker.bind_local_feed_id(2, second_echo_id);
 
         let ws_emotes = HashMap::from([("[房间专属]".to_string(), room_emote_url.to_string())]);
+        let mut queued_batches: Vec<Vec<String>> = Vec::new();
 
-        // 第 1 条 WS is_self 广播被去重，但应回填最新一条本地回显（id=3）并暴露未缓存 URL 以触发预取
-        assert!(!tracker.on_ws_self_danmaku("打call[房间专属]", t0));
-        assert!(backfill_self_echo_emotes(
+        // 第 1 条 WS is_self 广播被去重：按 FIFO 精确回填第 1 条本地回显（first_echo_id=3）并触发预取
+        let skipped_1 = try_dedup_ws_self_danmaku(
+            &mut tracker,
             &mut feed,
             "打call[房间专属]",
             &ws_emotes,
             Some(sticker_url),
-        ));
-        let (uncached, _) =
-            renderer.inspect_uncached_for_tui("打call[房间专属]", &ws_emotes, Some(sticker_url));
-        assert!(uncached.contains(&room_emote_url.to_string()));
-        assert!(uncached.contains(&sticker_url.to_string()));
+            t0,
+            |txt, em, su| {
+                let (urls, _) = renderer.inspect_uncached_for_tui(txt, em, su);
+                queued_batches.push(urls);
+            },
+        );
+        assert!(skipped_1);
+        assert_eq!(queued_batches.len(), 1);
+        assert!(queued_batches[0].contains(&room_emote_url.to_string()));
+        assert!(queued_batches[0].contains(&sticker_url.to_string()));
 
-        // 第 2 条 WS is_self 广播被去重，应继续回填较早的一条本地回显（id=2）
-        assert!(!tracker.on_ws_self_danmaku("打call[房间专属]", t0));
-        assert!(backfill_self_echo_emotes(
+        // 第 2 条 WS is_self 广播被去重：按 FIFO 精确回填第 2 条本地回显（second_echo_id=4）
+        let skipped_2 = try_dedup_ws_self_danmaku(
+            &mut tracker,
             &mut feed,
             "打call[房间专属]",
             &ws_emotes,
             None,
-        ));
+            t0,
+            |txt, em, su| {
+                let (urls, _) = renderer.inspect_uncached_for_tui(txt, em, su);
+                queued_batches.push(urls);
+            },
+        );
+        assert!(skipped_2);
+        assert_eq!(queued_batches.len(), 2);
 
-        // 全部已回填后再次调用返回 false，且他人消息（id=1）保持原状
+        // 若绑定的 local_feed_id 已被队列淘汰，绝不能误改历史上同文案的旧 is_self 条目（old_self_id=2）
         assert!(!backfill_self_echo_emotes(
             &mut feed,
+            Some(9999),
             "打call[房间专属]",
             &ws_emotes,
-            None,
-        ));
-        assert!(!backfill_self_echo_emotes(
-            &mut feed,
-            "打call[房间专属]",
-            &HashMap::new(),
-            None,
+            Some(sticker_url),
         ));
 
-        match &feed[0].kind {
-            FeedItemKind::Danmaku { emotes, sticker_url: su, .. } => {
-                assert!(emotes.is_empty());
-                assert!(su.is_none());
+        // 他人消息（id=1）和更早的历史自己消息（id=2）保持原状
+        for idx in [0usize, 1usize] {
+            match &feed[idx].kind {
+                FeedItemKind::Danmaku { emotes, sticker_url: su, .. } => {
+                    assert!(emotes.is_empty(), "feed[{idx}] must remain untouched");
+                    assert!(su.is_none(), "feed[{idx}] sticker must remain untouched");
+                }
+                _ => panic!("expected Danmaku"),
             }
-            _ => panic!("expected Danmaku"),
         }
-        match &feed[1].kind {
-            FeedItemKind::Danmaku { emotes, sticker_url: su, .. } => {
-                assert_eq!(emotes.get("[房间专属]").map(String::as_str), Some(room_emote_url));
-                assert!(su.is_none());
-            }
-            _ => panic!("expected Danmaku"),
-        }
+        // 第 1 条发送（feed[2], id=3）拿到第 1 条 WS 的 emotes + sticker_url（严格 FIFO）
         match &feed[2].kind {
             FeedItemKind::Danmaku { emotes, sticker_url: su, .. } => {
                 assert_eq!(emotes.get("[房间专属]").map(String::as_str), Some(room_emote_url));
@@ -4992,11 +5182,19 @@ mod tests {
             }
             _ => panic!("expected Danmaku"),
         }
+        // 第 2 条发送（feed[3], id=4）拿到第 2 条 WS 的 emotes（sticker_url 为 None）
+        match &feed[3].kind {
+            FeedItemKind::Danmaku { emotes, sticker_url: su, .. } => {
+                assert_eq!(emotes.get("[房间专属]").map(String::as_str), Some(room_emote_url));
+                assert!(su.is_none());
+            }
+            _ => panic!("expected Danmaku"),
+        }
 
-        // 后台预取完成后，原本空 emotes 的本地回显条目（id=2）应成功升级渲染为 Sixel 内联图形
+        // 后台预取完成后，原本空 emotes 的第 2 条本地回显（feed[3]）应成功升级渲染为 Sixel 内联图形
         assert!(store.prefetch_urls([room_emote_url]));
         let mut rendered = Vec::new();
-        render_feed_item_lines_with_emotes(&feed[1], 80, false, &renderer, &mut rendered);
+        render_feed_item_lines_with_emotes(&feed[3], 80, false, &renderer, &mut rendered);
         assert_eq!(rendered.len(), 1);
         assert!(
             rendered[0].contains("\x1b[s\x1bP0;1;0q"),

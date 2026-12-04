@@ -16,8 +16,29 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const EMOTE_HTTP_TIMEOUT_SECS: u64 = 5;
 const MAX_EMOTE_IMAGE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_PREFETCH_WORKERS: usize = 8;
+const MAX_CELL_RESIZE_RETRIES: usize = 3;
 const INDEX_CACHE_TTL_SECS: u64 = 7 * 24 * 3600;
 const INDEX_CACHE_FILENAME: &str = "index_pkg1.json";
+
+#[derive(Debug, PartialEq, Eq)]
+enum DiskCacheResult {
+    /// 已将当前尺寸的序列（或明确解码失败 `None`）提交至 `encoded_mem`
+    Committed(Option<String>),
+    /// 磁盘无编码缓存也无原图缓存
+    Miss,
+    /// 读取/转码期间发生并发 `refresh_cell_size`，结果未写入 `encoded_mem`，需按新尺寸重试
+    StaleCell,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CacheLookup {
+    /// 命中内存或磁盘并已提交当前尺寸的 `encoded_mem`（含已知失败 `None`）
+    Hit(Option<String>),
+    /// 内存与磁盘均未命中（需走网络下载）
+    Miss,
+    /// 磁盘已有原图/编码缓存，但连续并发缩放导致本次未能提交当前尺寸，不应重复触发网络下载
+    StaleCell,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CachedEmoteIndex {
@@ -96,7 +117,7 @@ pub fn fetch_anonymous_small_yellow_face_index() -> Option<HashMap<String, Strin
         .with_header("User-Agent", DEFAULT_USER_AGENT)
         .send()
         .ok()?;
-    if resp.status_code >= 400 {
+    if !(200..300).contains(&resp.status_code) {
         return None;
     }
     let text = resp.as_str().ok()?;
@@ -162,7 +183,7 @@ fn fetch_raw_image_bytes(url: &str) -> Option<Vec<u8>> {
         .with_header("Referer", "https://www.bilibili.com/")
         .send()
         .ok()?;
-    if resp.status_code >= 400 {
+    if !(200..300).contains(&resp.status_code) {
         return None;
     }
     let bytes = resp.into_bytes();
@@ -313,18 +334,18 @@ impl EmoteStore {
         url_hash: &str,
         raw_bytes: &[u8],
         cell: CellPixelSize,
-    ) -> Option<String> {
+    ) -> (Option<String>, bool) {
         let encoded = self.encode_for_protocol(raw_bytes, cell);
         if let Some(ref seq) = encoded
             && let Some(enc_path) = self.encoded_cache_path(url_hash, cell)
         {
             let _ = write_atomic(&enc_path, seq.as_bytes());
         }
-        self.insert_encoded_mem_if_cell_matches(url, encoded.clone(), cell);
-        encoded
+        let committed = self.insert_encoded_mem_if_cell_matches(url, encoded.clone(), cell);
+        (encoded, committed)
     }
 
-    fn load_or_transcode_from_disk(&self, url: &str, cell: CellPixelSize) -> Option<String> {
+    fn load_or_transcode_from_disk(&self, url: &str, cell: CellPixelSize) -> DiskCacheResult {
         let hash = url_sha256_hex(url);
 
         // 1. 优先命中已按当前协议与单元格尺寸编码好的磁盘序列缓存
@@ -332,8 +353,15 @@ impl EmoteStore {
             && let Ok(seq) = fs::read_to_string(&enc_path)
             && !seq.is_empty()
         {
-            self.insert_encoded_mem_if_cell_matches(url.to_string(), Some(seq.clone()), cell);
-            return Some(seq);
+            return if self.insert_encoded_mem_if_cell_matches(
+                url.to_string(),
+                Some(seq.clone()),
+                cell,
+            ) {
+                DiskCacheResult::Committed(Some(seq))
+            } else {
+                DiskCacheResult::StaleCell
+            };
         }
 
         // 2. 若命中原图缓存，进程内纯代码转码并回写同一快照尺寸的编码缓存
@@ -341,10 +369,37 @@ impl EmoteStore {
             && let Ok(raw_bytes) = fs::read(&raw_path)
             && !raw_bytes.is_empty()
         {
-            return self.encode_and_cache_raw(url.to_string(), &hash, &raw_bytes, cell);
+            let (encoded, committed) =
+                self.encode_and_cache_raw(url.to_string(), &hash, &raw_bytes, cell);
+            return if committed {
+                DiskCacheResult::Committed(encoded)
+            } else {
+                DiskCacheResult::StaleCell
+            };
         }
 
-        None
+        DiskCacheResult::Miss
+    }
+
+    fn lookup_cached_sequence(&self, url: &str) -> CacheLookup {
+        for _ in 0..MAX_CELL_RESIZE_RETRIES {
+            if let Some(entry) = self
+                .encoded_mem
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(url)
+            {
+                return CacheLookup::Hit(entry.clone());
+            }
+
+            let cell = self.cell_size();
+            match self.load_or_transcode_from_disk(url, cell) {
+                DiskCacheResult::Committed(seq) => return CacheLookup::Hit(seq),
+                DiskCacheResult::Miss => return CacheLookup::Miss,
+                DiskCacheResult::StaleCell => continue,
+            }
+        }
+        CacheLookup::StaleCell
     }
 
     /// 纯内存查询（零磁盘 I/O、零转码、零哈希；专供 TUI 主线程渲染热路径使用）
@@ -366,18 +421,10 @@ impl EmoteStore {
             return None;
         }
         let url = normalize_emote_url(raw_url)?;
-
-        if let Some(entry) = self
-            .encoded_mem
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&url)
-        {
-            return entry.clone();
+        match self.lookup_cached_sequence(&url) {
+            CacheLookup::Hit(seq) => seq,
+            CacheLookup::Miss | CacheLookup::StaleCell => None,
         }
-
-        let cell = self.cell_size();
-        self.load_or_transcode_from_disk(&url, cell)
     }
 
     /// 检查该 URL 是否已在内存缓存（成功或已记录失败，避免 TUI 重复派发后台下载）
@@ -397,12 +444,12 @@ impl EmoteStore {
             return None;
         }
         let url = normalize_emote_url(raw_url)?;
-        if let Some(hit) = self.get_cached_sequence(&url) {
-            return Some(hit);
+        match self.lookup_cached_sequence(&url) {
+            CacheLookup::Hit(seq) => return seq,
+            CacheLookup::StaleCell => return None,
+            CacheLookup::Miss => {}
         }
-        if self.is_known_in_memory(&url) {
-            return None;
-        }
+
         let cell = self.cell_size();
         if !self.allow_network {
             self.insert_encoded_mem_if_cell_matches(url, None, cell);
@@ -418,13 +465,25 @@ impl EmoteStore {
             }
         };
 
-        if let Some(raw_path) = self.raw_cache_path(&hash) {
-            let _ = write_atomic(&raw_path, &raw_bytes);
+        let mut persisted_raw = false;
+        for _ in 0..MAX_CELL_RESIZE_RETRIES {
+            // 网络下载可能耗时，每次编码前重新快照当前单元格尺寸，确保编码结果与磁盘/内存键严格一致；
+            // 仅在确认图像可解码后再落盘 raw PNG，防止异常 HTTP 200 HTML/损坏响应永久污染磁盘缓存。
+            let encode_cell = self.cell_size();
+            let (encoded, committed) =
+                self.encode_and_cache_raw(url.clone(), &hash, &raw_bytes, encode_cell);
+            if encoded.is_some()
+                && !persisted_raw
+                && let Some(raw_path) = self.raw_cache_path(&hash)
+            {
+                let _ = write_atomic(&raw_path, &raw_bytes);
+                persisted_raw = true;
+            }
+            if committed {
+                return encoded;
+            }
         }
-
-        // 网络下载可能耗时，编码前重新快照当前单元格尺寸，确保编码结果与磁盘/内存键严格一致
-        let encode_cell = self.cell_size();
-        self.encode_and_cache_raw(url, &hash, &raw_bytes, encode_cell)
+        None
     }
 
     /// 并发预取一批未进入内存缓存的表情 URL（磁盘读取/转码与网络下载均并行，最多 8 并发）。
@@ -1050,15 +1109,19 @@ mod tests {
         assert!(store.refresh_cell_size(new_cell));
         assert!(store.get_memory_sequence(url_a).is_none());
 
-        // 模拟后台线程仍持有旧快照 old_cell 完成磁盘命中读取与 raw 转码
-        let stale_hit_a = store
-            .load_or_transcode_from_disk(url_a, old_cell)
-            .expect("stale disk lookup returns old seq");
-        assert!(stale_hit_a.contains("\"1;1;20;20"));
-        let stale_enc_b = store
-            .encode_and_cache_raw(url_b.to_string(), &hash_b, &png, old_cell)
-            .expect("stale raw encode returns old seq");
-        assert!(stale_enc_b.contains("\"1;1;20;20"));
+        // 模拟后台线程仍持有旧快照 old_cell 完成磁盘命中读取与 raw 转码：必须识别为 StaleCell / committed=false
+        assert_eq!(
+            store.load_or_transcode_from_disk(url_a, old_cell),
+            DiskCacheResult::StaleCell
+        );
+        let (stale_enc_b, committed_b) =
+            store.encode_and_cache_raw(url_b.to_string(), &hash_b, &png, old_cell);
+        assert!(!committed_b, "stale snapshot must not commit to encoded_mem");
+        assert!(
+            stale_enc_b
+                .expect("stale raw encode still encodes old size")
+                .contains("\"1;1;20;20")
+        );
 
         // 严禁污染新尺寸的磁盘缓存目录与内存缓存
         let new_dir = dir.path().join("encoded").join("sixel_v2_14x28");
@@ -1198,5 +1261,127 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn fetch_and_encode_one_over_mock_http_handles_concurrent_resize_and_rejects_corrupt_raw_cache()
+    {
+        use std::sync::mpsc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let old_cell = CellPixelSize {
+            cell_w: 10,
+            cell_h: 20,
+        };
+        let new_cell = CellPixelSize {
+            cell_w: 14,
+            cell_h: 28,
+        };
+        let png = make_test_png(48, 48);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (req_arrived_tx, req_arrived_rx) = mpsc::channel::<()>();
+        let (release_resp_tx, release_resp_rx) = mpsc::channel::<()>();
+
+        let srv_png = png.clone();
+        let srv_handle = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                reader.read_line(&mut first).unwrap();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                if first.starts_with("GET /resize_http.png ") {
+                    // 通知主线程在 HTTP 下载进行中触发终端缩放，再放行响应
+                    req_arrived_tx.send(()).unwrap();
+                    release_resp_rx.recv().unwrap();
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        srv_png.len()
+                    )
+                    .unwrap();
+                    stream.write_all(&srv_png).unwrap();
+                } else if first.starts_with("GET /corrupt_200.png ") {
+                    let html = b"<html><body>temporary error</body></html>";
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        html.len()
+                    )
+                    .unwrap();
+                    stream.write_all(html).unwrap();
+                }
+            }
+        });
+
+        let store = Arc::new(EmoteStore::new(
+            Some(dir.path().to_path_buf()),
+            EmoteProtocol::Sixel,
+            old_cell,
+            true,
+        ));
+        let url_good = format!("{base}/resize_http.png");
+        let url_bad = format!("{base}/corrupt_200.png");
+
+        let store_worker = Arc::clone(&store);
+        let url_good_w = url_good.clone();
+        let worker = std::thread::spawn(move || store_worker.fetch_and_encode_one(&url_good_w));
+
+        // 在 HTTP 下载返回前并发触发 Sixel 单元格尺寸变化
+        req_arrived_rx.recv().unwrap();
+        assert!(store.refresh_cell_size(new_cell));
+        release_resp_tx.send(()).unwrap();
+
+        let encoded = worker
+            .join()
+            .unwrap()
+            .expect("post-download snapshot must encode at new_cell");
+        assert!(
+            encoded.contains("\"1;1;28;28"),
+            "expected new_cell 28x28 sequence, got: {encoded:?}"
+        );
+        assert_eq!(store.get_memory_sequence(&url_good), Some(encoded));
+
+        let hash_good = url_sha256_hex(&url_good);
+        assert!(
+            !dir.path()
+                .join("encoded")
+                .join("sixel_v2_10x20")
+                .join(format!("{hash_good}.seq"))
+                .exists(),
+            "old cell dir must not be populated when resize occurred during download"
+        );
+        assert!(
+            fs::read_to_string(
+                dir.path()
+                    .join("encoded")
+                    .join("sixel_v2_14x28")
+                    .join(format!("{hash_good}.seq"))
+            )
+            .unwrap()
+            .contains("\"1;1;28;28")
+        );
+        assert!(dir.path().join("raw").join(format!("{hash_good}.png")).exists());
+
+        // HTTP 200 非图像 HTML 响应：内存记为失败以防同会话重试风暴，但绝不落盘污染 raw 缓存
+        assert!(store.fetch_and_encode_one(&url_bad).is_none());
+        assert!(store.is_known_in_memory(&url_bad));
+        let hash_bad = url_sha256_hex(&url_bad);
+        assert!(
+            !dir.path()
+                .join("raw")
+                .join(format!("{hash_bad}.png"))
+                .exists(),
+            "corrupt HTTP 200 payload must not poison raw disk cache"
+        );
+
+        srv_handle.join().unwrap();
     }
 }

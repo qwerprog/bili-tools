@@ -178,20 +178,35 @@ fn dynamic_type_label(dtype: &str) -> &'static str {
     }
 }
 
+fn insert_emote_prefer_non_empty(out: &mut HashMap<String, String>, name: &str, url: &str) {
+    let key = name.trim();
+    if key.is_empty() {
+        return;
+    }
+    let val = url.trim();
+    match out.get_mut(key) {
+        Some(existing) => {
+            if existing.is_empty() && !val.is_empty() {
+                *existing = val.to_string();
+            }
+        }
+        None => {
+            out.insert(key.to_string(), val.to_string());
+        }
+    }
+}
+
 fn collect_rich_text_emotes(nodes: Option<&Vec<Value>>, out: &mut HashMap<String, String>) {
     let Some(arr) = nodes else {
         return;
     };
     for node in arr {
         if node["type"].as_str() == Some("RICH_TEXT_NODE_TYPE_EMOJI") {
-            let text = node["emoji"]["text"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .or_else(|| node["text"].as_str().filter(|s| !s.is_empty()));
-            let url = node["emoji"]["icon_url"].as_str().unwrap_or("").trim();
-            if let Some(name) = text {
-                out.entry(name.to_string()).or_insert_with(|| url.to_string());
-            }
+            let emoji_text = node["emoji"]["text"].as_str().unwrap_or("");
+            let node_text = node["text"].as_str().unwrap_or("");
+            let url = node["emoji"]["icon_url"].as_str().unwrap_or("");
+            insert_emote_prefer_non_empty(out, emoji_text, url);
+            insert_emote_prefer_non_empty(out, node_text, url);
         }
     }
 }
@@ -207,22 +222,19 @@ pub(crate) fn extract_dynamic_emotes(item: &Value) -> HashMap<String, String> {
     );
     if let Some(obj) = md["desc"]["emote"].as_object() {
         for (k, v) in obj {
-            let name = v["text"].as_str().filter(|s| !s.is_empty()).unwrap_or(k);
-            let url = v["url"].as_str().unwrap_or("").trim();
-            if !name.is_empty() {
-                map.entry(name.to_string()).or_insert_with(|| url.to_string());
+            if !v.is_object() {
+                continue;
+            }
+            let url = v["url"].as_str().unwrap_or("");
+            insert_emote_prefer_non_empty(&mut map, k, url);
+            if let Some(text) = v["text"].as_str() {
+                insert_emote_prefer_non_empty(&mut map, text, url);
             }
         }
     }
     if item["orig"].is_object() {
         for (k, v) in extract_dynamic_emotes(&item["orig"]) {
-            match map.get_mut(&k) {
-                Some(existing) if existing.is_empty() && !v.is_empty() => *existing = v,
-                Some(_) => {}
-                None => {
-                    map.insert(k, v);
-                }
-            }
+            insert_emote_prefer_non_empty(&mut map, &k, &v);
         }
     }
     map
@@ -630,7 +642,17 @@ mod tests {
                                     "icon_url": "https://i0.hdslb.com/bfs/emote/doge.png"
                                 }
                             }
-                        ]
+                        ],
+                        "emote": {
+                            " [打call] ": {
+                                "text": " [动态_打call] ",
+                                "url": " https://i0.hdslb.com/bfs/emote/call.png "
+                            },
+                            "[动态_打call]": {
+                                "text": "[动态_打call]",
+                                "url": ""
+                            }
+                        }
                     }
                 }
             },
@@ -667,6 +689,14 @@ mod tests {
         assert_eq!(
             map.get("[吃瓜]").map(String::as_str),
             Some("https://i0.hdslb.com/bfs/emote/chigua.png")
+        );
+        assert_eq!(
+            map.get("[打call]").map(String::as_str),
+            Some("https://i0.hdslb.com/bfs/emote/call.png")
+        );
+        assert_eq!(
+            map.get("[动态_打call]").map(String::as_str),
+            Some("https://i0.hdslb.com/bfs/emote/call.png")
         );
     }
 }
