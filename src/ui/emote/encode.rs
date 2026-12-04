@@ -164,7 +164,7 @@ fn detect_stdout_winsize() -> Option<CellPixelSize> {
 }
 
 /// 预乘 Alpha 后执行高质量重采样再反预乘，避免透明边缘 PNG 缩小后与 `[0,0,0,0]` 混色产生黑边晕环
-fn resize_rgba_premultiplied(src: &RgbaImage, tw: u32, th: u32) -> RgbaImage {
+pub(crate) fn resize_rgba_premultiplied(src: &RgbaImage, tw: u32, th: u32) -> RgbaImage {
     if src.width() == tw && src.height() == th {
         return src.clone();
     }
@@ -392,11 +392,17 @@ fn push_sixel_rle(out: &mut String, masks: &[u8]) {
     }
 }
 
-/// 纯 Rust 将 RGBA 图像编码为透明背景 (`P2=1`) + 精确光栅尺寸 (`"1;1;W;H`) 的 Sixel 原始序列
+/// 纯 Rust 将 RGBA 图像编码为透明背景 (`P2=1`) + 精确光栅尺寸 (`"1;1;W;H`) 的 Sixel 原始序列（默认最多 64 色）
 pub fn encode_sixel_raw(rgba: &RgbaImage) -> String {
+    encode_sixel_raw_with_colors(rgba, MAX_SIXEL_COLORS)
+}
+
+/// 纯 Rust 将 RGBA 图像编码为透明背景 (`P2=1`) + 精确光栅尺寸 (`"1;1;W;H`) 的 Sixel 原始序列，
+/// 支持指定调色板上限（最多 255 色，保证寄存器 `#1..=#255` 兼容所有标准 Sixel 终端）。
+pub fn encode_sixel_raw_with_colors(rgba: &RgbaImage, max_colors: usize) -> String {
     let w = rgba.width() as usize;
     let h = rgba.height() as usize;
-    let mut out = String::with_capacity(w * h + 256);
+    let mut out = String::with_capacity((w * h / 2).max(256));
 
     // P1=0 (由光栅属性覆盖为 1:1), P2=1 (透明背景，不覆写未绘制像素), P3=0
     let _ = write!(out, "\x1bP0;1;0q\"1;1;{w};{h}");
@@ -406,7 +412,8 @@ pub fn encode_sixel_raw(rgba: &RgbaImage) -> String {
         return out;
     }
 
-    let raw_palette = quantize_median_cut(rgba, MAX_SIXEL_COLORS);
+    let palette_cap = max_colors.clamp(2, 255);
+    let raw_palette = quantize_median_cut(rgba, palette_cap);
     if raw_palette.is_empty() {
         out.push_str("\x1b\\");
         return out;
@@ -427,17 +434,45 @@ pub fn encode_sixel_raw(rgba: &RgbaImage) -> String {
         }
     }
 
-    // 预映射整图像素索引（None 表示透明像素）
+    // 预映射整图像素索引（None 表示透明像素）；大图启用 15-bit 懒加载查找表加速百倍
     let mut indexed: Vec<Option<u16>> = vec![None; w * h];
     let mut color_used = vec![false; palette_rgb.len()];
+    let use_lut = w.saturating_mul(h) > 4096;
+    let mut lut = if use_lut {
+        vec![u16::MAX; 32 * 32 * 32]
+    } else {
+        Vec::new()
+    };
+
     for y in 0..h {
+        let row_off = y * w;
         for x in 0..w {
             let px = rgba.get_pixel(x as u32, y as u32);
             if px[3] < ALPHA_OPAQUE_THRESHOLD {
                 continue;
             }
-            let idx = nearest_palette_idx([px[0], px[1], px[2]], &palette_rgb);
-            indexed[y * w + x] = Some(idx as u16);
+            let idx = if use_lut {
+                let r5 = (px[0] >> 3) as usize;
+                let g5 = (px[1] >> 3) as usize;
+                let b5 = (px[2] >> 3) as usize;
+                let key = (r5 << 10) | (g5 << 5) | b5;
+                let cached = lut[key];
+                if cached != u16::MAX {
+                    cached as usize
+                } else {
+                    let center = [
+                        ((r5 << 3) | 4) as u8,
+                        ((g5 << 3) | 4) as u8,
+                        ((b5 << 3) | 4) as u8,
+                    ];
+                    let found = nearest_palette_idx(center, &palette_rgb);
+                    lut[key] = found as u16;
+                    found
+                }
+            } else {
+                nearest_palette_idx([px[0], px[1], px[2]], &palette_rgb)
+            };
+            indexed[row_off + x] = Some(idx as u16);
             color_used[idx] = true;
         }
     }
@@ -461,44 +496,50 @@ pub fn encode_sixel_raw(rgba: &RgbaImage) -> String {
         return out;
     };
 
-    let mut band_masks = vec![0u8; w];
-    let mut band_colors: Vec<usize> = Vec::with_capacity(palette_rgb.len());
+    // 单遍扫描每个 6 行 band 构建各色位图，避免大图多色场景 O(bands * colors * w) 重复扫行
+    let mut color_to_slot = vec![usize::MAX; palette_rgb.len()];
+    let mut band_slots: Vec<(usize, usize)> = Vec::with_capacity(palette_rgb.len());
+    let mut slot_masks: Vec<Vec<u8>> = Vec::new();
 
     for band in 0..=last_band {
         let y0 = band * 6;
         let y1 = (y0 + 6).min(h);
 
-        band_colors.clear();
-        for y in y0..y1 {
+        band_slots.clear();
+        for (bit, y) in (y0..y1).enumerate() {
+            let bit_mask = 1u8 << bit;
             let row = &indexed[y * w..(y + 1) * w];
-            for cell in row {
+            for (x, cell) in row.iter().enumerate() {
                 if let Some(c) = *cell {
                     let cu = c as usize;
-                    if !band_colors.contains(&cu) {
-                        band_colors.push(cu);
-                    }
+                    let slot = if color_to_slot[cu] != usize::MAX {
+                        color_to_slot[cu]
+                    } else {
+                        let s = band_slots.len();
+                        color_to_slot[cu] = s;
+                        band_slots.push((cu, s));
+                        if s >= slot_masks.len() {
+                            slot_masks.push(vec![0u8; w]);
+                        }
+                        s
+                    };
+                    slot_masks[slot][x] |= bit_mask;
                 }
             }
         }
-        band_colors.sort_unstable();
 
-        for (ci, &color_idx) in band_colors.iter().enumerate() {
-            band_masks.fill(0);
-            for (bit, y) in (y0..y1).enumerate() {
-                let row = &indexed[y * w..(y + 1) * w];
-                let bit_mask = 1u8 << bit;
-                for (x, cell) in row.iter().enumerate() {
-                    if *cell == Some(color_idx as u16) {
-                        band_masks[x] |= bit_mask;
-                    }
-                }
-            }
+        // 按寄存器顺序确定性输出
+        band_slots.sort_unstable_by_key(|&(color_idx, _)| color_idx);
+
+        for (ci, &(color_idx, slot)) in band_slots.iter().enumerate() {
             let reg = color_idx + 1;
             let _ = write!(out, "#{reg}");
-            push_sixel_rle(&mut out, &band_masks);
-            if ci + 1 < band_colors.len() {
+            push_sixel_rle(&mut out, &slot_masks[slot]);
+            if ci + 1 < band_slots.len() {
                 out.push('$');
             }
+            slot_masks[slot].fill(0);
+            color_to_slot[color_idx] = usize::MAX;
         }
 
         if band < last_band {
@@ -605,6 +646,39 @@ pub fn encode_iterm2_inline(png_bytes: &[u8]) -> Option<String> {
     Some(format!(
         "\x1b]1337;File=inline=1;width=2;height=1:{b64}\x07"
     ))
+}
+
+/// Kitty Graphics 协议多行块级编码：`a=T,f=100,c={cols},r={rows},C=1,q=2`（`C=1` 不移动光标，4096 字节分块）
+pub fn encode_kitty_block_from_png(png_bytes: &[u8], cols: usize, rows: usize) -> String {
+    let cols = cols.max(1);
+    let rows = rows.max(1);
+    let b64 = general_purpose::STANDARD.encode(png_bytes);
+    let bytes = b64.as_bytes();
+    let total_chunks = bytes.len().div_ceil(KITTY_CHUNK_SIZE).max(1);
+    let mut out = String::with_capacity(b64.len() + total_chunks * 48);
+
+    for (idx, chunk) in bytes.chunks(KITTY_CHUNK_SIZE).enumerate() {
+        let is_last = idx + 1 == total_chunks;
+        let more = if is_last { 0 } else { 1 };
+        let chunk_str = std::str::from_utf8(chunk).expect("base64 is valid ASCII");
+        if idx == 0 {
+            let _ = write!(
+                out,
+                "\x1b_Ga=T,f=100,c={cols},r={rows},C=1,q=2,m={more};{chunk_str}\x1b\\"
+            );
+        } else {
+            let _ = write!(out, "\x1b_Gq=2,m={more};{chunk_str}\x1b\\");
+        }
+    }
+    out
+}
+
+/// iTerm2 OSC 1337 多行块级编码：`\x1b]1337;File=inline=1;width={cols};height={rows};preserveAspectRatio=1:<base64>\x07`
+pub fn encode_iterm2_block(image_bytes: &[u8], cols: usize, rows: usize) -> String {
+    let cols = cols.max(1);
+    let rows = rows.max(1);
+    let b64 = general_purpose::STANDARD.encode(image_bytes);
+    format!("\x1b]1337;File=inline=1;width={cols};height={rows};preserveAspectRatio=1:{b64}\x07")
 }
 
 #[cfg(test)]

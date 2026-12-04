@@ -1,8 +1,11 @@
-use crate::api::comment::{CommentPageData, ReplyItem, SubReplyPageData};
+use crate::api::comment::{CommentPageData, ReplyItem, ReplyPicture, SubReplyPageData};
 use crate::ui::components::{
     Cell, Column, InfoCard, print_table_with_emotes,
 };
 use crate::ui::emote::EmoteRenderer;
+use crate::ui::image_render::{
+    ImageFitSpec, RenderedBlockImage, TerminalImageRenderer, format_scrolling_image_strips,
+};
 use crate::ui::theme::{BILI_CYAN, BILI_PINK};
 use crate::utils::string::{format_timestamp, truncate_to_width};
 use crossterm::style::{Color, Stylize};
@@ -123,6 +126,87 @@ fn format_picture_tag(count: usize, use_color: bool) -> String {
     }
 }
 
+fn render_picture_attachments(
+    out: &mut String,
+    pictures: &[ReplyPicture],
+    indent: &str,
+    indent_width: usize,
+    available_width: usize,
+    use_color: bool,
+    image_ctx: Option<(&TerminalImageRenderer, ImageFitSpec)>,
+) {
+    if pictures.is_empty() {
+        return;
+    }
+
+    if let Some((img_renderer, spec)) = image_ctx
+        && img_renderer.is_graphical()
+    {
+        let mut rendered: Vec<RenderedBlockImage> = Vec::with_capacity(pictures.len());
+        let mut failed = 0usize;
+        for pic in pictures {
+            if let Some(block) = img_renderer.get_cached(&pic.img_src, spec) {
+                rendered.push(block);
+            } else {
+                failed += 1;
+            }
+        }
+        if !rendered.is_empty() {
+            out.push_str(&format_scrolling_image_strips(
+                &rendered,
+                indent,
+                indent_width,
+                available_width,
+            ));
+            if failed > 0 {
+                let _ = writeln!(out, "{indent}{}", format_picture_tag(failed, use_color));
+            }
+            return;
+        }
+    }
+
+    let _ = writeln!(
+        out,
+        "{indent}{}",
+        format_picture_tag(pictures.len(), use_color)
+    );
+}
+
+/// 渲染 `--root <RPID>` 根评论卡片下方的内联配图缩略图（仅在图形协议下输出）
+pub fn render_root_pictures_block(
+    root_item: &ReplyItem,
+    width: usize,
+    use_color: bool,
+    image_ctx: Option<(&TerminalImageRenderer, ImageFitSpec)>,
+) -> String {
+    if root_item.content.pictures.is_empty() {
+        return String::new();
+    }
+    let Some((img_renderer, spec)) = image_ctx else {
+        return String::new();
+    };
+    if !img_renderer.is_graphical() {
+        return String::new();
+    }
+    let avail_w = width.saturating_sub(6).max(28);
+    let mut out = String::new();
+    let mut rendered: Vec<RenderedBlockImage> = Vec::with_capacity(root_item.content.pictures.len());
+    for pic in &root_item.content.pictures {
+        if let Some(block) = img_renderer.get_cached(&pic.img_src, spec) {
+            rendered.push(block);
+        }
+    }
+    if !rendered.is_empty() {
+        out.push_str(&format_scrolling_image_strips(&rendered, "    ", 4, avail_w));
+        let missing = root_item.content.pictures.len().saturating_sub(rendered.len());
+        if missing > 0 {
+            let _ = writeln!(out, "    {}", format_picture_tag(missing, use_color));
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_inline_sub_replies(
     out: &mut String,
     parent: &ReplyItem,
@@ -131,6 +215,7 @@ fn render_inline_sub_replies(
     width: usize,
     use_color: bool,
     emote_renderer: &EmoteRenderer,
+    image_ctx: Option<(&TerminalImageRenderer, ImageFitSpec)>,
 ) {
     if parent.replies.is_empty() && parent.rcount == 0 {
         return;
@@ -224,12 +309,16 @@ fn render_inline_sub_replies(
             let _ = writeln!(out, "{}", line.into_scrolling_line(&line_prefix));
         }
         if !child.content.pictures.is_empty() {
-            let pic_tag = format_picture_tag(child.content.pictures.len(), use_color);
-            if use_color {
-                let _ = writeln!(out, "      {} {}", cont_sym.dark_grey(), pic_tag);
-            } else {
-                let _ = writeln!(out, "      {cont_sym} {pic_tag}");
-            }
+            // `      {cont_sym} ` 视觉宽度固定为 6 + 2 + 1 = 9 列
+            render_picture_attachments(
+                out,
+                &child.content.pictures,
+                &line_prefix,
+                9,
+                sub_body_w,
+                use_color,
+                image_ctx,
+            );
         }
     }
 
@@ -274,6 +363,7 @@ pub fn render_comment_list(
 }
 
 /// 渲染支持终端内联表情的多行树状评论视图
+#[cfg(test)]
 pub fn render_comment_list_with_emotes(
     data: &CommentPageData,
     video_label: &str,
@@ -282,6 +372,30 @@ pub fn render_comment_list_with_emotes(
     width: usize,
     use_color: bool,
     emote_renderer: &EmoteRenderer,
+) -> String {
+    render_comment_list_with_media(
+        data,
+        video_label,
+        page,
+        sort_label,
+        width,
+        use_color,
+        emote_renderer,
+        None,
+    )
+}
+
+/// 渲染支持终端内联表情与评论配图缩略图的多行树状评论视图
+#[allow(clippy::too_many_arguments)]
+pub fn render_comment_list_with_media(
+    data: &CommentPageData,
+    video_label: &str,
+    page: u32,
+    sort_label: &str,
+    width: usize,
+    use_color: bool,
+    emote_renderer: &EmoteRenderer,
+    image_ctx: Option<(&TerminalImageRenderer, ImageFitSpec)>,
 ) -> String {
     let entries = build_root_entries(data, page);
     if entries.is_empty() {
@@ -342,10 +456,14 @@ pub fn render_comment_list_with_emotes(
         }
 
         if !reply.content.pictures.is_empty() {
-            let _ = writeln!(
-                out,
-                "      {}",
-                format_picture_tag(reply.content.pictures.len(), use_color)
+            render_picture_attachments(
+                &mut out,
+                &reply.content.pictures,
+                "      ",
+                6,
+                body_w,
+                use_color,
+                image_ctx,
             );
         }
 
@@ -359,6 +477,7 @@ pub fn render_comment_list_with_emotes(
             width,
             use_color,
             emote_renderer,
+            image_ctx,
         );
 
         if idx + 1 < entries.len() {
@@ -432,8 +551,9 @@ pub fn build_root_info_card(
         .add_row("内容", Cell::plain(body).with_emotes(root_item.emote_map()))
 }
 
-/// 渲染指定根评论下的完整多行楼中楼列表（支持终端内联表情）
-pub fn render_sub_reply_list_with_emotes(
+/// 渲染指定根评论下的完整多行楼中楼列表（支持终端内联表情与评论配图缩略图）
+#[allow(clippy::too_many_arguments)]
+pub fn render_sub_reply_list_with_media(
     sub: &SubReplyPageData,
     root_rpid: i64,
     video_label: &str,
@@ -441,6 +561,7 @@ pub fn render_sub_reply_list_with_emotes(
     width: usize,
     use_color: bool,
     emote_renderer: &EmoteRenderer,
+    image_ctx: Option<(&TerminalImageRenderer, ImageFitSpec)>,
 ) -> String {
     if sub.replies.is_empty() {
         return String::new();
@@ -493,10 +614,14 @@ pub fn render_sub_reply_list_with_emotes(
             let _ = writeln!(out, "{}", seg.into_scrolling_line("      "));
         }
         if !r.content.pictures.is_empty() {
-            let _ = writeln!(
-                out,
-                "      {}",
-                format_picture_tag(r.content.pictures.len(), use_color)
+            render_picture_attachments(
+                &mut out,
+                &r.content.pictures,
+                "      ",
+                6,
+                wrap_w,
+                use_color,
+                image_ctx,
             );
         }
         if r.is_up_liked() {
@@ -763,6 +888,60 @@ mod tests {
             &EmoteRenderer::disabled(),
         );
         assert!(plain.contains("太强了[doge]真绝[缺失表情]！"));
+        assert!(!plain.contains('\x1b'));
+    }
+
+    #[test]
+    fn render_comment_list_with_media_renders_inline_picture_strip_and_falls_back_cleanly() {
+        use crate::ui::emote::{CellPixelSize, EmoteProtocol};
+        use crate::ui::image_render::tests::make_test_jpeg;
+        use crate::ui::image_render::{ImageFitSpec, ImageStore, TerminalImageRenderer};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let spec = ImageFitSpec::comment_thumbnail(30, 8);
+        let store = Arc::new(ImageStore::new(
+            Some(dir.path().to_path_buf()),
+            EmoteProtocol::Sixel,
+            CellPixelSize {
+                cell_w: 10,
+                cell_h: 20,
+            },
+            false,
+        ));
+        let pic_url = "https://example.com/1.png";
+        store.seed_raw_image(pic_url, spec, &make_test_jpeg(240, 120));
+        let img_renderer = TerminalImageRenderer::with_store(store);
+
+        let data = sample_comment_page();
+        let rendered = render_comment_list_with_media(
+            &data,
+            "BV1xx",
+            1,
+            "按热度",
+            100,
+            false,
+            &EmoteRenderer::disabled(),
+            Some((&img_renderer, spec)),
+        );
+        // 置顶评论配图已渲染为 Sixel 多行图像带，且包含 6 列缩进与行预留定位序列
+        assert!(rendered.contains("\x1bP0;1;0q\"1;1;240;120"));
+        assert!(rendered.contains("\r\x1b[6A\x1b[6C\x1b[s"));
+        assert!(!rendered.contains("[🖼 图片 ×1]"));
+
+        // 禁用图片渲染器时保留传统 [🖼 图片 ×1] 文本标签，零 ESC 转义
+        let disabled = TerminalImageRenderer::disabled(EmoteProtocol::Plain);
+        let plain = render_comment_list_with_media(
+            &data,
+            "BV1xx",
+            1,
+            "按热度",
+            100,
+            false,
+            &EmoteRenderer::disabled(),
+            Some((&disabled, spec)),
+        );
+        assert!(plain.contains("[🖼 图片 ×1]"));
         assert!(!plain.contains('\x1b'));
     }
 }

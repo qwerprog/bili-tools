@@ -109,6 +109,13 @@ pub fn emote_cache_dir() -> io::Result<PathBuf> {
     Ok(path)
 }
 
+/// 返回终端图片原图与编码序列缓存目录（如 ~/.cache/bit/images）
+pub fn image_cache_dir() -> io::Result<PathBuf> {
+    let path = cache_dir()?.join("images");
+    fs::create_dir_all(&path)?;
+    Ok(path)
+}
+
 /// 临时文件在 Unix 上以 0600 创建，完整写入后替换目标，避免截断旧凭据。
 pub fn write_private(path: &Path, contents: &[u8]) -> io::Result<()> {
     let raw_parent = path

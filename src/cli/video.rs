@@ -1713,6 +1713,17 @@ pub fn handle_video(cmd: VideoCommands) -> Result<()> {
                         entries.iter().map(|(msg, map)| (msg.as_str(), map, None)),
                     );
                 }
+                let term_w = terminal_width();
+                let thumb_spec =
+                    crate::ui::image_render::comment_thumbnail_spec(term_w.saturating_sub(11).max(28));
+                let image_renderer = crate::ui::image_render::TerminalImageRenderer::from_runtime();
+                if image_renderer.is_graphical() {
+                    let pic_urls = sub.collect_picture_urls();
+                    if !pic_urls.is_empty() {
+                        image_renderer
+                            .prefetch_thumbnails(pic_urls.iter().map(String::as_str), thumb_spec);
+                    }
+                }
 
                 print_spacer();
                 if let Some(ref root_item) = sub.root
@@ -1724,6 +1735,17 @@ pub fn handle_video(cmd: VideoCommands) -> Result<()> {
                         sub.page.count,
                     );
                     card.print_with_emotes(Some(&emote_renderer));
+                    if !is_quiet() && image_renderer.is_graphical() && !root_item.content.pictures.is_empty() {
+                        let pic_block = crate::ui::comment_fmt::render_root_pictures_block(
+                            root_item,
+                            term_w,
+                            color_enabled(),
+                            Some((&image_renderer, thumb_spec)),
+                        );
+                        if !pic_block.is_empty() {
+                            write_stdout_broken_pipe_safe(&pic_block)?;
+                        }
+                    }
                     print_spacer();
                 }
 
@@ -1741,14 +1763,15 @@ pub fn handle_video(cmd: VideoCommands) -> Result<()> {
                     )),
                 );
                 if !is_quiet() {
-                    let rendered = crate::ui::comment_fmt::render_sub_reply_list_with_emotes(
+                    let rendered = crate::ui::comment_fmt::render_sub_reply_list_with_media(
                         &sub,
                         root_rpid,
                         &video,
                         page,
-                        terminal_width(),
+                        term_w,
                         color_enabled(),
                         &emote_renderer,
+                        Some((&image_renderer, thumb_spec)),
                     );
                     write_stdout_broken_pipe_safe(&rendered)?;
                 }
@@ -1804,14 +1827,26 @@ pub fn handle_video(cmd: VideoCommands) -> Result<()> {
             }
 
             if !is_quiet() {
-                let rendered = crate::ui::comment_fmt::render_comment_list_with_emotes(
+                let term_w = terminal_width();
+                let thumb_spec =
+                    crate::ui::image_render::comment_thumbnail_spec(term_w.saturating_sub(11).max(28));
+                let image_renderer = crate::ui::image_render::TerminalImageRenderer::from_runtime();
+                if image_renderer.is_graphical() {
+                    let pic_urls = data.collect_picture_urls();
+                    if !pic_urls.is_empty() {
+                        image_renderer
+                            .prefetch_thumbnails(pic_urls.iter().map(String::as_str), thumb_spec);
+                    }
+                }
+                let rendered = crate::ui::comment_fmt::render_comment_list_with_media(
                     &data,
                     &video,
                     page,
                     sort_label,
-                    terminal_width(),
+                    term_w,
                     color_enabled(),
                     &emote_renderer,
+                    Some((&image_renderer, thumb_spec)),
                 );
                 write_stdout_broken_pipe_safe(&rendered)?;
             }

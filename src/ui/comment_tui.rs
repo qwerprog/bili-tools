@@ -1,5 +1,6 @@
 use crate::api::comment::{
-    CommentPageData, CommentPageInfo, ReplyContent, ReplyItem, ReplyMember, SubReplyPageData,
+    CommentPageData, CommentPageInfo, ReplyContent, ReplyItem, ReplyMember, ReplyPicture,
+    SubReplyPageData,
 };
 use crate::auth::cookies::Cookies;
 use crate::cli::args::CommentSort;
@@ -12,6 +13,7 @@ use crate::ui::components::{
 use crate::ui::emote::{
     EmoteRenderer, KITTY_DELETE_ALL, SYNC_OUTPUT_BEGIN, SYNC_OUTPUT_END,
 };
+use crate::ui::image_render::{ImageFitSpec, TerminalImageRenderer};
 use crate::ui::theme::{BILI_CYAN, BILI_PINK, color_enabled};
 use crate::utils::string::{display_width, format_timestamp, pad_to_width, truncate_to_width};
 use crossterm::cursor::{Hide, MoveTo, Show};
@@ -150,6 +152,11 @@ pub(crate) enum InputMode {
         rpid: i64,
         preview: String,
     },
+    ImagePreview {
+        author: String,
+        pictures: Vec<ReplyPicture>,
+        index: usize,
+    },
     Help,
 }
 
@@ -197,6 +204,7 @@ enum TuiEvent {
         result: std::result::Result<(), String>,
     },
     EmoteReady,
+    ImageReady,
 }
 
 pub(crate) fn format_reply_message(target: &ComposeTarget, raw_input: &str) -> String {
@@ -934,6 +942,7 @@ pub fn run_comment_tui(ctx: CommentTuiContext) -> Result<()> {
 
     let _guard = TerminalGuard::enter()?;
     let emote_renderer = EmoteRenderer::from_runtime();
+    let image_renderer = TerminalImageRenderer::from_runtime();
     let (tx, rx) = mpsc::channel::<TuiEvent>();
     let mut state = CommentTuiState::new(&ctx);
 
@@ -965,6 +974,67 @@ pub fn run_comment_tui(ctx: CommentTuiContext) -> Result<()> {
         } else {
             None
         };
+
+    // 非阻塞后台高清图片加载线程：按当前预览图优先下载编码，就绪即通知主循环重绘
+    let image_req_tx: Option<mpsc::Sender<(Vec<String>, ImageFitSpec)>> =
+        if image_renderer.is_graphical() {
+            let (itx, irx) = mpsc::channel::<(Vec<String>, ImageFitSpec)>();
+            let img_store = image_renderer.store_handle();
+            let notify_tx = tx.clone();
+            std::thread::spawn(move || {
+                while let Ok((urls, spec)) = irx.recv() {
+                    for (idx, url) in urls.into_iter().enumerate() {
+                        let _ = img_store.fetch_and_encode_one(&url, spec);
+                        // 首张为当前正在查看的图片，无论成功或失败都立即刷新（失败时切换为错误提示）
+                        if idx == 0 && notify_tx.send(TuiEvent::ImageReady).is_err() {
+                            return;
+                        }
+                    }
+                    if notify_tx.send(TuiEvent::ImageReady).is_err() {
+                        break;
+                    }
+                }
+            });
+            Some(itx)
+        } else {
+            None
+        };
+
+    let queue_preview_images = |st: &CommentTuiState| {
+        let Some(ref itx) = image_req_tx else {
+            return;
+        };
+        let InputMode::ImagePreview {
+            pictures, index, ..
+        } = &st.mode
+        else {
+            return;
+        };
+        if pictures.is_empty() {
+            return;
+        }
+        let (cols_u16, rows_u16) = crossterm::terminal::size().unwrap_or((88, 26));
+        let cols = (cols_u16 as usize).max(40);
+        let rows = (rows_u16 as usize).max(12);
+        let layout = compute_preview_modal_layout(cols, rows);
+        let spec = ImageFitSpec::modal_preview(layout.img_max_cols, layout.img_max_rows);
+        let cur_idx = (*index).min(pictures.len() - 1);
+        let mut urls = Vec::new();
+        // 优先加载当前图，再预热相邻前后图，切换更丝滑
+        for offset in [0usize, 1, pictures.len().saturating_sub(1)] {
+            let i = (cur_idx + offset) % pictures.len();
+            let u = pictures[i].img_src.trim();
+            if !u.is_empty()
+                && !image_renderer.is_known_in_memory(u, spec)
+                && !urls.iter().any(|x| x == u)
+            {
+                urls.push(u.to_string());
+            }
+        }
+        if !urls.is_empty() {
+            let _ = itx.send((urls, spec));
+        }
+    };
 
     let queue_threads_emotes = |threads: &[CommentThread]| {
         let Some(ref etx) = emote_req_tx else {
@@ -1064,12 +1134,27 @@ pub fn run_comment_tui(ctx: CommentTuiContext) -> Result<()> {
                     queue_threads_emotes(&state.threads);
                 }
                 TuiEvent::DeleteDone { rpid, result } => state.apply_delete_done(rpid, result),
-                TuiEvent::EmoteReady => {}
+                TuiEvent::EmoteReady | TuiEvent::ImageReady => {}
             }
         }
 
+        let preview_loading = if image_renderer.is_graphical()
+            && let InputMode::ImagePreview {
+                pictures, index, ..
+            } = &state.mode
+            && let Some(pic) = pictures.get((*index).min(pictures.len().saturating_sub(1)))
+        {
+            let (cols_u16, rows_u16) = crossterm::terminal::size().unwrap_or((88, 26));
+            let layout =
+                compute_preview_modal_layout((cols_u16 as usize).max(40), (rows_u16 as usize).max(12));
+            let spec = ImageFitSpec::modal_preview(layout.img_max_cols, layout.img_max_rows);
+            !pic.img_src.trim().is_empty() && !image_renderer.is_known_in_memory(&pic.img_src, spec)
+        } else {
+            false
+        };
         let any_loading = state.loading_page
             || state.pending_action
+            || preview_loading
             || state.threads.iter().any(|t| t.loading_sub);
         if any_loading && last_spinner.elapsed() >= Duration::from_millis(100) {
             state.spinner_tick = (state.spinner_tick + 1) % SPINNER_FRAMES.len();
@@ -1086,7 +1171,7 @@ pub fn run_comment_tui(ctx: CommentTuiContext) -> Result<()> {
         }
 
         if dirty {
-            render_tui_frame(&mut state, &emote_renderer)?;
+            render_tui_frame(&mut state, &emote_renderer, &image_renderer)?;
             dirty = false;
         }
 
@@ -1096,6 +1181,8 @@ pub fn run_comment_tui(ctx: CommentTuiContext) -> Result<()> {
                     if emote_renderer.refresh_cell_size() {
                         queue_threads_emotes(&state.threads);
                     }
+                    let _ = image_renderer.refresh_cell_size();
+                    queue_preview_images(&state);
                     dirty = true;
                 }
                 Event::Key(KeyEvent {
@@ -1108,6 +1195,7 @@ pub fn run_comment_tui(ctx: CommentTuiContext) -> Result<()> {
                     if handle_key_event(&mut state, &ctx, &tx, code, modifiers) {
                         break;
                     }
+                    queue_preview_images(&state);
                 }
                 _ => {}
             }
@@ -1133,6 +1221,52 @@ fn handle_key_event(
         InputMode::Help => {
             // 任意键返回浏览模式
             state.mode = InputMode::Browse;
+            false
+        }
+        InputMode::ImagePreview {
+            author,
+            pictures,
+            mut index,
+        } => {
+            match (code, modifiers) {
+                (KeyCode::Esc, _)
+                | (KeyCode::Enter, _)
+                | (KeyCode::Char('q' | 'Q' | 'v' | 'V'), _) => {
+                    state.mode = InputMode::Browse;
+                }
+                (KeyCode::Left, _) | (KeyCode::Char('h' | 'p' | 'k'), _) => {
+                    if pictures.len() > 1 {
+                        index = if index == 0 {
+                            pictures.len() - 1
+                        } else {
+                            index - 1
+                        };
+                    }
+                    state.mode = InputMode::ImagePreview {
+                        author,
+                        pictures,
+                        index,
+                    };
+                }
+                (KeyCode::Right, _)
+                | (KeyCode::Char('l' | 'n' | 'j' | ' '), _) => {
+                    if pictures.len() > 1 {
+                        index = (index + 1) % pictures.len();
+                    }
+                    state.mode = InputMode::ImagePreview {
+                        author,
+                        pictures,
+                        index,
+                    };
+                }
+                _ => {
+                    state.mode = InputMode::ImagePreview {
+                        author,
+                        pictures,
+                        index,
+                    };
+                }
+            }
             false
         }
         InputMode::ConfirmDelete { rpid, preview } => {
@@ -1478,6 +1612,21 @@ fn handle_browse_key(
         }
         (KeyCode::Char('?'), _) => {
             state.mode = InputMode::Help;
+        }
+        (KeyCode::Char('v' | 'V'), _) => {
+            if let Some((item, _, _)) = state.selected_item() {
+                if !item.content.pictures.is_empty() {
+                    state.mode = InputMode::ImagePreview {
+                        author: item.author_name().to_string(),
+                        pictures: item.content.pictures.clone(),
+                        index: 0,
+                    };
+                } else {
+                    state.set_toast("当前选中的评论没有配图", false);
+                }
+            } else {
+                state.set_toast("当前选中的条目没有配图", false);
+            }
         }
         (KeyCode::Char('j'), _) | (KeyCode::Down, _) => state.move_selection(1),
         (KeyCode::Char('k'), _) | (KeyCode::Up, _) => state.move_selection(-1),
@@ -1884,13 +2033,47 @@ fn spawn_fetch_subs(
     });
 }
 
-fn render_tui_frame(state: &mut CommentTuiState, emote_renderer: &EmoteRenderer) -> Result<()> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PreviewModalLayout {
+    box_w: usize,
+    box_h: usize,
+    start_x: u16,
+    start_y: u16,
+    inner_w: usize,
+    img_max_cols: usize,
+    img_max_rows: usize,
+}
+
+fn compute_preview_modal_layout(cols: usize, rows: usize) -> PreviewModalLayout {
+    let box_w = cols.saturating_sub(4).clamp(32, cols.max(32)).min(cols);
+    let box_h = rows.saturating_sub(4).clamp(10, rows.max(10)).min(rows);
+    let start_x = (cols.saturating_sub(box_w) / 2) as u16;
+    let start_y = (rows.saturating_sub(box_h) / 2) as u16;
+    let inner_w = box_w.saturating_sub(4).max(16);
+    // 顶部边框 1 行 + 底部 URL 说明 1 行 + 底部边框 1 行 = 3 行，其余全用于图片居中展示
+    let img_max_rows = box_h.saturating_sub(3).max(4);
+    PreviewModalLayout {
+        box_w,
+        box_h,
+        start_x,
+        start_y,
+        inner_w,
+        img_max_cols: inner_w,
+        img_max_rows,
+    }
+}
+
+fn render_tui_frame(
+    state: &mut CommentTuiState,
+    emote_renderer: &EmoteRenderer,
+    image_renderer: &TerminalImageRenderer,
+) -> Result<()> {
     let (cols_u16, rows_u16) = crossterm::terminal::size().unwrap_or((88, 26));
     let cols = (cols_u16 as usize).max(40);
     let rows = (rows_u16 as usize).max(12);
     let use_color = color_enabled();
     let is_kitty = emote_renderer.is_kitty();
-    let use_sync = emote_renderer.is_graphical();
+    let use_sync = emote_renderer.is_graphical() || image_renderer.is_graphical();
 
     let mut stdout = std::io::stdout();
     if use_sync {
@@ -1986,6 +2169,13 @@ fn render_tui_frame(state: &mut CommentTuiState, emote_renderer: &EmoteRenderer)
         let mut visual_lines: Vec<String> = Vec::with_capacity(body_height * 2);
         let mut node_ranges: Vec<(usize, usize)> = Vec::new();
         let sel_idx = state.selected_node.min(nodes.len().saturating_sub(1));
+        let disabled_emotes = EmoteRenderer::disabled();
+        // 图片预览浮层覆盖中部时暂停背景表情图形，避免穿透遮挡弹窗内容
+        let bg_emote_renderer = if matches!(state.mode, InputMode::ImagePreview { .. }) {
+            &disabled_emotes
+        } else {
+            emote_renderer
+        };
 
         for (ni, node) in nodes.iter().enumerate() {
             let is_sel = ni == sel_idx;
@@ -1996,7 +2186,7 @@ fn render_tui_frame(state: &mut CommentTuiState, emote_renderer: &EmoteRenderer)
                 is_sel,
                 cols,
                 use_color,
-                emote_renderer,
+                bg_emote_renderer,
                 &mut visual_lines,
             );
             let end_line = visual_lines.len();
@@ -2303,12 +2493,16 @@ fn render_tui_frame(state: &mut CommentTuiState, emote_renderer: &EmoteRenderer)
                 write!(stdout, "\x1b[K{legend}").ok();
             }
         }
-        InputMode::Browse | InputMode::Help => {
+        InputMode::Browse | InputMode::Help | InputMode::ImagePreview { .. } => {
             if use_color {
                 write!(stdout, "{}\r\n", sep.as_str().dark_grey()).ok();
             } else {
                 write!(stdout, "{sep}\r\n").ok();
             }
+            let selected_pic_cnt = state
+                .selected_item()
+                .map(|(item, _, _)| item.content.pictures.len())
+                .unwrap_or(0);
             let status_rendered = if state.loading_page || state.pending_action {
                 let spin = SPINNER_FRAMES[state.spinner_tick % SPINNER_FRAMES.len()];
                 let raw =
@@ -2326,6 +2520,16 @@ fn render_tui_frame(state: &mut CommentTuiState, emote_renderer: &EmoteRenderer)
                     } else {
                         raw.as_str().with(BILI_CYAN).to_string()
                     }
+                } else {
+                    raw
+                }
+            } else if selected_pic_cnt > 0 {
+                let raw = truncate_to_width(
+                    &format!(" 🖼 当前评论含 {selected_pic_cnt} 张配图 · 按 v 高清预览"),
+                    cols.saturating_sub(1),
+                );
+                if use_color {
+                    raw.as_str().with(BILI_CYAN).bold().to_string()
                 } else {
                     raw
                 }
@@ -2353,9 +2557,9 @@ fn render_tui_frame(state: &mut CommentTuiState, emote_renderer: &EmoteRenderer)
             write!(stdout, "\x1b[K{status_rendered}\r\n").ok();
 
             let raw_legend = if state.root_mode_rpid.is_some() {
-                " hjkl/←↓↑→ 移动·折展 · / 搜索 · n/p 翻页 · L 点赞 · r 回复此条 · d 删除 · ? 帮助 · q 退出"
+                " hjkl/←↓↑→ 移动·折展 · v 看图 · / 搜索 · n/p 翻页 · L 点赞 · r 回复 · d 删除 · ? 帮助 · q 退出"
             } else {
-                " hjkl/←↓↑→ 移动·折展 · / 搜索 · n/p 翻页 · s 排序 · L 点赞 · r 回复此条 · c 评论视频 · d 删除 · ? 帮助 · q 退出"
+                " hjkl/←↓↑→ 移动·折展 · v 看图 · / 搜索 · n/p 翻页 · s 排序 · L 点赞 · r 回复 · c 评论 · d 删除 · ? 帮助 · q 退出"
             };
             let legend = truncate_to_width(raw_legend, cols.saturating_sub(1));
             if use_color {
@@ -2366,6 +2570,26 @@ fn render_tui_frame(state: &mut CommentTuiState, emote_renderer: &EmoteRenderer)
         }
     }
 
+    if let InputMode::ImagePreview {
+        author,
+        pictures,
+        index,
+    } = &state.mode
+    {
+        render_image_preview_modal(
+            &mut stdout,
+            cols,
+            rows,
+            use_color,
+            state.spinner_tick,
+            author,
+            pictures,
+            *index,
+            image_renderer,
+        )?;
+        cursor_pos = None;
+    }
+
     if let Some((cx, cy)) = cursor_pos {
         queue!(stdout, MoveTo(cx, cy), Show).map_err(BiliLiveError::Io)?;
     }
@@ -2373,6 +2597,163 @@ fn render_tui_frame(state: &mut CommentTuiState, emote_renderer: &EmoteRenderer)
         write!(stdout, "{SYNC_OUTPUT_END}").ok();
     }
     stdout.flush().map_err(BiliLiveError::Io)?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_image_preview_modal(
+    stdout: &mut std::io::Stdout,
+    cols: usize,
+    rows: usize,
+    use_color: bool,
+    spinner_tick: usize,
+    author: &str,
+    pictures: &[ReplyPicture],
+    index: usize,
+    image_renderer: &TerminalImageRenderer,
+) -> Result<()> {
+    if pictures.is_empty() {
+        return Ok(());
+    }
+    let idx = index.min(pictures.len() - 1);
+    let pic = &pictures[idx];
+    let layout = compute_preview_modal_layout(cols, rows);
+    let top_inner = layout.box_w.saturating_sub(2);
+
+    // 1. 顶边标题栏
+    let dim_part = if pic.img_width > 0 && pic.img_height > 0 {
+        format!(" · {}×{}", pic.img_width, pic.img_height)
+    } else {
+        String::new()
+    };
+    let title_plain = format!(
+        " 🖼 图片预览 ({}/{}) · @{}{} ",
+        idx + 1,
+        pictures.len(),
+        author,
+        dim_part
+    );
+    let title_trunc = truncate_to_width(&title_plain, top_inner.saturating_sub(2));
+    let top_right_dashes = top_inner.saturating_sub(1 + display_width(&title_trunc));
+    queue!(stdout, MoveTo(layout.start_x, layout.start_y)).map_err(BiliLiveError::Io)?;
+    if use_color {
+        write!(
+            stdout,
+            "\x1b[0m{}{}{}\x1b[0m",
+            "╭─".with(BILI_CYAN),
+            title_trunc.as_str().with(BILI_PINK).bold(),
+            format!("{}╮", "─".repeat(top_right_dashes)).with(BILI_CYAN)
+        )
+        .ok();
+    } else {
+        write!(stdout, "╭─{title_trunc}{}╮", "─".repeat(top_right_dashes)).ok();
+    }
+
+    // 2. 清空弹窗内部区域（覆盖底部背景评论文字）
+    let blank_inner = " ".repeat(layout.inner_w);
+    for r in 0..layout.img_max_rows {
+        let y = layout.start_y + 1 + r as u16;
+        queue!(stdout, MoveTo(layout.start_x, y)).map_err(BiliLiveError::Io)?;
+        if use_color {
+            write!(
+                stdout,
+                "\x1b[0m{} {blank_inner} {}\x1b[0m",
+                "│".with(BILI_CYAN),
+                "│".with(BILI_CYAN)
+            )
+            .ok();
+        } else {
+            write!(stdout, "│ {blank_inner} │").ok();
+        }
+    }
+
+    // 3. 底部 URL / 尺寸信息行
+    let url_y = layout.start_y + 1 + layout.img_max_rows as u16;
+    let url_trunc = truncate_to_width(pic.img_src.trim(), layout.inner_w);
+    let url_padded = pad_to_width(&url_trunc, layout.inner_w);
+    queue!(stdout, MoveTo(layout.start_x, url_y)).map_err(BiliLiveError::Io)?;
+    if use_color {
+        write!(
+            stdout,
+            "\x1b[0m{} {} {}\x1b[0m",
+            "│".with(BILI_CYAN),
+            url_padded.as_str().dark_grey(),
+            "│".with(BILI_CYAN)
+        )
+        .ok();
+    } else {
+        write!(stdout, "│ {url_padded} │").ok();
+    }
+
+    // 4. 底边操作提示
+    let footer_hint = if pictures.len() > 1 {
+        " ←/→ 或 h/l 切图 · Esc / q / v 关闭 "
+    } else {
+        " Esc / q / v 关闭 "
+    };
+    let footer_trunc = truncate_to_width(footer_hint, top_inner.saturating_sub(2));
+    let bot_left_dashes = top_inner.saturating_sub(1 + display_width(&footer_trunc));
+    let bot_y = layout.start_y + layout.box_h.saturating_sub(1) as u16;
+    queue!(stdout, MoveTo(layout.start_x, bot_y)).map_err(BiliLiveError::Io)?;
+    if use_color {
+        write!(
+            stdout,
+            "\x1b[0m{}{}{}\x1b[0m",
+            format!("╰{}", "─".repeat(bot_left_dashes)).with(BILI_CYAN),
+            footer_trunc.as_str().dark_grey(),
+            "─╯".with(BILI_CYAN)
+        )
+        .ok();
+    } else {
+        write!(stdout, "╰{}{footer_trunc}─╯", "─".repeat(bot_left_dashes)).ok();
+    }
+
+    // 5. 居中绘制高清图像（或加载中 / 非图形降级提示）
+    let write_centered_msg = |stdout: &mut std::io::Stdout, row_offset: usize, msg: &str, warn: bool| -> Result<()> {
+        let trunc = truncate_to_width(msg, layout.inner_w);
+        let msg_w = display_width(&trunc);
+        let x = layout.start_x + 2 + ((layout.inner_w.saturating_sub(msg_w)) / 2) as u16;
+        let y = layout.start_y + 1 + row_offset.min(layout.img_max_rows.saturating_sub(1)) as u16;
+        queue!(stdout, MoveTo(x, y)).map_err(BiliLiveError::Io)?;
+        if use_color {
+            if warn {
+                write!(stdout, "{}", trunc.as_str().yellow()).ok();
+            } else {
+                write!(stdout, "{}", trunc.as_str().dark_grey()).ok();
+            }
+        } else {
+            write!(stdout, "{trunc}").ok();
+        }
+        Ok(())
+    };
+
+    let mid_row = layout.img_max_rows / 2;
+    if !image_renderer.is_graphical() {
+        write_centered_msg(stdout, mid_row.saturating_sub(1), "当前终端处于非图形模式，无法内联渲染图片", true)?;
+        write_centered_msg(
+            stdout,
+            mid_row,
+            "可使用 --emote=sixel|kitty|iterm 在支持的终端中开启预览",
+            false,
+        )?;
+        return Ok(());
+    }
+
+    let spec = ImageFitSpec::modal_preview(layout.img_max_cols, layout.img_max_rows);
+    if let Some(block) = image_renderer.get_memory(&pic.img_src, spec) {
+        let img_x = layout.start_x + 2 + ((layout.inner_w.saturating_sub(block.cols)) / 2) as u16;
+        let img_y =
+            layout.start_y + 1 + ((layout.img_max_rows.saturating_sub(block.rows)) / 2) as u16;
+        queue!(stdout, MoveTo(img_x, img_y)).map_err(BiliLiveError::Io)?;
+        write!(stdout, "\x1b[s{}\x1b[u", block.seq).ok();
+    } else if image_renderer.is_known_in_memory(&pic.img_src, spec) || pic.img_src.trim().is_empty() {
+        write_centered_msg(stdout, mid_row, "⚠ 图片加载或解码失败，请检查网络或查看下方原图链接", true)?;
+    } else {
+        let spin = SPINNER_FRAMES[spinner_tick % SPINNER_FRAMES.len()];
+        let msg = format!("{spin} 正在加载高清图片 ({}/{})...", idx + 1, pictures.len());
+        write_centered_msg(stdout, mid_row, &msg, false)?;
+    }
+
     Ok(())
 }
 
@@ -2408,6 +2789,7 @@ fn render_help_lines(
         "    j / ↓ , k / ↑      上下移动选中评论或楼中楼",
         "    l / →              展开楼中楼 / 进入子回复",
         "    h / ←              收起当前楼中楼并回到根评论",
+        "    v                  高清弹窗预览当前选中评论的配图（←/→ 切换多图）",
         "    /                  搜索当前页评论（回车后 n/p 跳转，Enter 定位，Esc 退出）",
         "    PgUp / PgDn        快速上下翻动 5 条",
         "    g / Home , G / End 跳转到顶部 / 底部",
@@ -3339,5 +3721,97 @@ mod tests {
         // 选中行应使用背景空格占位 + 全宽高亮条，且视觉列宽严格等于 cols
         assert!(body_line.contains("\x1b[s  \x1b[u\x1bP0;1;0q"));
         assert_eq!(display_width_ansi(body_line), cols);
+    }
+
+    #[test]
+    fn comment_tui_v_key_opens_image_preview_modal_cycles_pictures_and_closes_cleanly() {
+        let ctx = make_ctx(None);
+        let (tx, _rx) = mpsc::channel();
+        let mut state = CommentTuiState::new(&ctx);
+
+        let no_pic = make_reply(101, 1, "PlainUser", "纯文字评论", 0);
+        let mut with_pics = make_reply(102, 2, "PicUser", "带两张图的评论", 0);
+        with_pics.content.pictures = vec![
+            ReplyPicture {
+                img_src: "https://i0.hdslb.com/bfs/new_dyn/a.jpg".to_string(),
+                img_width: 633,
+                img_height: 657,
+            },
+            ReplyPicture {
+                img_src: "https://i0.hdslb.com/bfs/new_dyn/b.jpg".to_string(),
+                img_width: 1168,
+                img_height: 206,
+            },
+        ];
+        state.threads = vec![
+            CommentThread::from_root(no_pic, false),
+            CommentThread::from_root(with_pics, false),
+        ];
+
+        // 1. 无图评论按 v 停留在 Browse 并弹出提示
+        assert!(!handle_key_event(
+            &mut state,
+            &ctx,
+            &tx,
+            KeyCode::Char('v'),
+            KeyModifiers::NONE,
+        ));
+        assert!(matches!(state.mode, InputMode::Browse));
+        assert!(
+            state
+                .active_toast()
+                .is_some_and(|t| t.text.contains("没有配图"))
+        );
+
+        // 2. 移到带图评论后按 v 进入 ImagePreview，默认第 1 张
+        handle_key_event(&mut state, &ctx, &tx, KeyCode::Char('j'), KeyModifiers::NONE);
+        assert!(!handle_key_event(
+            &mut state,
+            &ctx,
+            &tx,
+            KeyCode::Char('v'),
+            KeyModifiers::NONE,
+        ));
+        assert!(matches!(
+            &state.mode,
+            InputMode::ImagePreview { author, pictures, index: 0 }
+                if author == "PicUser" && pictures.len() == 2
+        ));
+
+        // 3. 右键/左键循环切换多图
+        handle_key_event(&mut state, &ctx, &tx, KeyCode::Right, KeyModifiers::NONE);
+        assert!(matches!(
+            state.mode,
+            InputMode::ImagePreview { index: 1, .. }
+        ));
+        handle_key_event(&mut state, &ctx, &tx, KeyCode::Right, KeyModifiers::NONE);
+        assert!(matches!(
+            state.mode,
+            InputMode::ImagePreview { index: 0, .. }
+        ));
+        handle_key_event(&mut state, &ctx, &tx, KeyCode::Left, KeyModifiers::NONE);
+        assert!(matches!(
+            state.mode,
+            InputMode::ImagePreview { index: 1, .. }
+        ));
+
+        // 4. Esc 关闭预览返回 Browse（不退出 TUI）
+        assert!(!handle_key_event(
+            &mut state,
+            &ctx,
+            &tx,
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+        ));
+        assert!(matches!(state.mode, InputMode::Browse));
+
+        // 5. 弹窗布局在窄屏与大屏下均严守终端边界
+        for (cols, rows) in [(40usize, 12usize), (88, 26), (160, 45)] {
+            let l = compute_preview_modal_layout(cols, rows);
+            assert!(l.start_x as usize + l.box_w <= cols);
+            assert!(l.start_y as usize + l.box_h <= rows);
+            assert!(l.img_max_cols >= 16);
+            assert!(l.img_max_rows >= 4);
+        }
     }
 }

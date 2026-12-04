@@ -62,7 +62,7 @@ pub struct ReplyMember {
     pub level_info: ReplyLevelInfo,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReplyPicture {
     #[serde(default)]
     pub img_src: String,
@@ -356,6 +356,34 @@ impl CommentPageData {
         }
         entries
     }
+
+    /// 收集当前评论页（含置顶与楼中楼）所有评论配图 URL，供并发预取缩略图
+    pub fn collect_picture_urls(&self) -> Vec<String> {
+        let mut urls = Vec::new();
+        let mut push_pics = |r: &ReplyItem| {
+            for p in &r.content.pictures {
+                let s = p.img_src.trim();
+                if !s.is_empty() {
+                    urls.push(s.to_string());
+                }
+            }
+            for sub in &r.replies {
+                for p in &sub.content.pictures {
+                    let s = p.img_src.trim();
+                    if !s.is_empty() {
+                        urls.push(s.to_string());
+                    }
+                }
+            }
+        };
+        if let Some(pinned) = self.pinned_reply() {
+            push_pics(pinned);
+        }
+        for r in &self.replies {
+            push_pics(r);
+        }
+        urls
+    }
 }
 
 fn map_comment_api_error(code: i64, msg: &str, action: &str) -> BiliLiveError {
@@ -448,6 +476,28 @@ impl SubReplyPageData {
             entries.push((r.clean_message(), r.emote_map()));
         }
         entries
+    }
+
+    /// 收集楼中楼页（含根评论与子回复）所有评论配图 URL
+    pub fn collect_picture_urls(&self) -> Vec<String> {
+        let mut urls = Vec::new();
+        if let Some(ref root) = self.root {
+            for p in &root.content.pictures {
+                let s = p.img_src.trim();
+                if !s.is_empty() {
+                    urls.push(s.to_string());
+                }
+            }
+        }
+        for r in &self.replies {
+            for p in &r.content.pictures {
+                let s = p.img_src.trim();
+                if !s.is_empty() {
+                    urls.push(s.to_string());
+                }
+            }
+        }
+        urls
     }
 }
 
