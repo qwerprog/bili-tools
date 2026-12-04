@@ -12,7 +12,7 @@ pub use encode::{
 pub use layout::{
     GRAPHIC_EMOTE_DISPLAY_WIDTH, RawToken, RenderedLine, ResolvedSegment, parse_emote_tokens,
     render_segments_line, sanitize_single_line_text, segments_display_width,
-    truncate_resolved_segments, wrap_resolved_segments,
+    sixel_placeholder_for_emote, truncate_resolved_segments, wrap_resolved_segments,
 };
 
 use clap::ValueEnum;
@@ -435,14 +435,22 @@ impl EmoteRenderer {
                         if let Some(ref u) = resolved_url
                             && let Some(seq) = lookup_seq(u)
                         {
-                            out.push(ResolvedSegment::Graphic { seq, is_sixel });
+                            out.push(ResolvedSegment::Graphic {
+                                seq,
+                                is_sixel,
+                                placeholder: sixel_placeholder_for_emote(name),
+                            });
                         } else {
                             // 已知表情但处于 Text 模式、URL 为空/无效、或图片下载/解码失败 -> 优雅降级
                             out.push(ResolvedSegment::FallbackEmote(name.to_string()));
                         }
                     } else if let Some(fb_url) = lookup_fallback(name) {
                         if let Some(seq) = lookup_seq(&fb_url) {
-                            out.push(ResolvedSegment::Graphic { seq, is_sixel });
+                            out.push(ResolvedSegment::Graphic {
+                                seq,
+                                is_sixel,
+                                placeholder: sixel_placeholder_for_emote(name),
+                            });
                         } else {
                             out.push(ResolvedSegment::FallbackEmote(name.to_string()));
                         }
@@ -505,6 +513,7 @@ impl EmoteRenderer {
                     return vec![ResolvedSegment::Graphic {
                         seq,
                         is_sixel: self.is_sixel(),
+                        placeholder: sixel_placeholder_for_emote(text),
                     }];
                 }
             }

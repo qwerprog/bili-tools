@@ -874,7 +874,11 @@ mod tests {
         ]);
 
         let rendered = render_comment_list_with_emotes(&data, "BV1xx", 1, "按热度", 100, false, &renderer);
-        assert!(rendered.contains(&format!("{SIXEL_LINE_RESERVE}      太强了\x1b[s\x1bP0;1;0q")));
+        assert!(
+            rendered.contains(&format!(
+                "{SIXEL_LINE_RESERVE}      太强了\x1b[s\x1b[8m🐶\x1b[28m\x1b[u\x1bP0;1;0q"
+            ))
+        );
         assert!(rendered.contains("\x1b\\\x1b[u\x1b[2C真绝[缺失表情]！"));
 
         // 禁用渲染器（如非 TTY 管道）绝不输出任何图形转义

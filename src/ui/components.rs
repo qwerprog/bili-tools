@@ -163,9 +163,14 @@ fn match_inline_sixel_unit(s: &str, start: usize) -> Option<(usize, usize)> {
     }
     let bytes = s.as_bytes();
     let mut i = start + 3;
-    // 允许可选的 `\x1b[s  \x1b[u` 背景空格占位前缀
-    if let Some(after_bg) = s.get(i..).and_then(|r| r.strip_prefix("  \x1b[u")) {
-        let _ = after_bg;
+    // 允许可选的前置占位前缀：
+    // 1) 隐身 2 列占位字符 `\x1b[8m<ch>\x1b[28m\x1b[u`（支持鼠标划选与选中背景透出）
+    // 2) 兼容背景空格占位 `  \x1b[u`
+    if let Some(after_conceal) = s.get(i..).and_then(|r| r.strip_prefix("\x1b[8m")) {
+        if let Some(end_off) = after_conceal.find("\x1b[28m\x1b[u") {
+            i += 4 + end_off + 8;
+        }
+    } else if s.get(i..).is_some_and(|r| r.starts_with("  \x1b[u")) {
         i += 5;
     }
     if bytes.get(i) != Some(&0x1b) || bytes.get(i + 1) != Some(&b'P') {
@@ -1117,6 +1122,9 @@ mod tests {
         let sixel_bg = "哈哈\x1b[s  \x1b[u\x1bP0;1;0q\"1;1;20;20\x1b\\\x1b[u\x1b[2C真棒";
         assert_eq!(display_width_ansi(sixel_bg), 10);
 
+        let sixel_ph = "哈哈\x1b[s\x1b[8m🥺\x1b[28m\x1b[u\x1bP0;1;0q\"1;1;20;20\x1b\\\x1b[u\x1b[2C真棒";
+        assert_eq!(display_width_ansi(sixel_ph), 10);
+
         let kitty_multi = "哈哈\x1b_Ga=T,f=100,c=2,r=1,q=2,m=1;AAAA\x1b\\\x1b_Gq=2,m=0;BBBB\x1b\\真棒";
         assert_eq!(display_width_ansi(kitty_multi), 10);
 
@@ -1124,7 +1132,7 @@ mod tests {
         assert_eq!(display_width_ansi(iterm), 10);
 
         // 截断至 6 列（目标内容宽 5）："哈哈"(4) + 图形(2) > 5，必须整体跳过图形，绝不撕裂转义序列
-        for line in [sixel, sixel_bg, kitty_multi, iterm] {
+        for line in [sixel, sixel_bg, sixel_ph, kitty_multi, iterm] {
             let t6 = truncate_ansi_to_width(line, 6);
             assert_eq!(display_width_ansi(&t6), 5);
             assert!(!t6.contains("\x1bP") && !t6.contains("\x1b_G") && !t6.contains("\x1b]1337"));
@@ -1138,7 +1146,7 @@ mod tests {
 
         // 选中高亮背景条宽度必须严格等于 cols
         let bg = "\x1b[48;2;46;52;68m";
-        let hi = apply_selection_bg(sixel_bg, 20, bg);
+        let hi = apply_selection_bg(sixel_ph, 20, bg);
         assert_eq!(display_width_ansi(&hi), 20);
     }
 

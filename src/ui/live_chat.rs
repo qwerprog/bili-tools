@@ -4766,7 +4766,11 @@ mod tests {
             // TUI 备用屏中不额外输出滚动预留 \n\x1b[1A
             assert!(!line.contains(SIXEL_LINE_RESERVE));
         }
-        assert!(tui_lines.iter().any(|l| l.contains("\x1b[s\x1bP0;1;0q")));
+        assert!(
+            tui_lines
+                .iter()
+                .any(|l| l.contains("\x1b[s\x1b[8m🐶\x1b[28m\x1b[u\x1bP0;1;0q"))
+        );
 
         // 滚动流模式 (-f) 含 Sixel 表情的行必须前置 \n\x1b[1A
         let ev = LiveEvent::Danmaku {
@@ -4788,7 +4792,7 @@ mod tests {
         let follow_sixel =
             format_follow_line_with_emotes_width(&ev, false, &sixel_renderer, 80).unwrap();
         assert!(follow_sixel.starts_with(SIXEL_LINE_RESERVE));
-        assert!(follow_sixel.contains("哈哈\x1b[s\x1bP0;1;0q"));
+        assert!(follow_sixel.contains("哈哈\x1b[s\x1b[8m🐶\x1b[28m\x1b[u\x1bP0;1;0q"));
         assert!(follow_sixel.ends_with("\x1b\\\x1b[u\x1b[2C"));
 
         // 窄终端下 -f 模式必须按显示宽度折行，且每条含 Sixel 的物理行都各自带 \n\x1b[1A 预留、不超出宽度
@@ -4936,7 +4940,7 @@ mod tests {
                 2,
                 "sticker-only item (use_color={use_color}) must render body line: {sixel_lines:?}"
             );
-            assert!(sixel_lines[1].contains("\x1b[s\x1bP0;1;0q"));
+            assert!(sixel_lines[1].contains("\x1b[s\x1b[8m😀\x1b[28m\x1b[u\x1bP0;1;0q"));
             for line in &sixel_lines {
                 assert!(display_width_ansi(line) <= 28);
             }
@@ -5197,7 +5201,7 @@ mod tests {
         render_feed_item_lines_with_emotes(&feed[3], 80, false, &renderer, &mut rendered);
         assert_eq!(rendered.len(), 1);
         assert!(
-            rendered[0].contains("\x1b[s\x1bP0;1;0q"),
+            rendered[0].contains("\x1b[s\x1b[8m😀\x1b[28m\x1b[u\x1bP0;1;0q"),
             "backfilled room emote should upgrade to inline graphic: {:?}",
             rendered[0]
         );

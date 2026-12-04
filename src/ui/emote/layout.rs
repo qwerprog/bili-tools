@@ -1,10 +1,52 @@
-use super::encode::{SIXEL_LINE_RESERVE, with_sixel_bg_spaces};
+use super::encode::{SIXEL_LINE_RESERVE, with_sixel_placeholder};
 use crate::utils::string::display_width;
 use crossterm::style::{Color, Stylize};
 use unicode_width::UnicodeWidthChar;
 
 /// 单个图形内联表情在终端中的固定显示列宽（2 列 × 1 行，与 1 个中文汉字等宽）
 pub const GRAPHIC_EMOTE_DISPLAY_WIDTH: usize = 2;
+
+/// 为 Sixel 内联表情挑选严格的单个宽字符（显示宽度恒为 2、无 VS16 变体选择符）作为隐身占位字符，
+/// 既能让终端鼠标划选覆盖到行尾表情，也能在复制到剪贴板时保留贴近语义的 Emoji。
+pub fn sixel_placeholder_for_emote(name: &str) -> char {
+    let inner = name
+        .trim()
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(name.trim())
+        .trim();
+    let lower = inner.to_ascii_lowercase();
+
+    if lower.contains("doge") || inner.contains("狗头") {
+        return '🐶';
+    }
+    match inner {
+        "笑哭" | "喜极而泣" => '😂',
+        "委屈" | "酸了" | "可怜" => '🥺',
+        "吃瓜" => '🍉',
+        "大笑" | "偷笑" | "奸笑" | "哈哈" => '😄',
+        "大哭" | "哭泣" | "泪目" | "流泪" => '😭',
+        "微笑" | "妙啊" | "脸红" | "害羞" => '🙂',
+        "支持" | "赞" | "点赞" | "给力" | "强" => '👍',
+        "思考" | "疑惑" | "黑人问号" | "问号" => '🤔',
+        "滑稽" | "斜眼笑" => '😏',
+        "藏狐" => '🦊',
+        "三花猫" | "猫" | "猫咪" => '🐱',
+        "给心心" | "爱心" | "比心" => '💖',
+        "鼓掌" | "打call" => '👏',
+        "生气" | "抓狂" | "发怒" => '😡',
+        "惊讶" | "吃惊" | "吓" | "震惊" => '😱',
+        "干杯" => '🍻',
+        "抱抱" => '🤗',
+        "辣眼睛" | "捂脸" => '🙈',
+        "墨镜" | "酷" => '😎',
+        "星星眼" | "喜欢" | "花痴" => '🤩',
+        "玫瑰" | "花" => '🌹',
+        "火" | "热" => '🔥',
+        _ if lower == "ok" => '👌',
+        _ => '😀',
+    }
+}
 
 /// 文本降级模式（`--emote=text` / SSH / 缺失 URL）下 `[doge]` 的 ANSI 高亮颜色
 pub const EMOTE_FALLBACK_COLOR: Color = Color::Yellow;
@@ -126,8 +168,12 @@ pub fn sanitize_single_line_text(input: &str) -> String {
 pub enum ResolvedSegment {
     /// 普通文本（按 `display_width` 计算列宽，沿用所在行样式）
     Text(String),
-    /// 图形内联表情（严格占据 `2` 列宽 × `1` 行高）
-    Graphic { seq: String, is_sixel: bool },
+    /// 图形内联表情（严格占据 `2` 列宽 × `1` 行高，`placeholder` 为 Sixel 隐身划选占位宽字符）
+    Graphic {
+        seq: String,
+        is_sixel: bool,
+        placeholder: char,
+    },
     /// 降级文本表情（`--emote=text` / SSH / URL 缺失 / 图片解码失败，按 `display_width` 计算列宽）
     FallbackEmote(String),
 }
@@ -214,13 +260,18 @@ pub fn wrap_resolved_segments(
                     }
                 }
             }
-            ResolvedSegment::Graphic { seq, is_sixel } => {
+            ResolvedSegment::Graphic {
+                seq,
+                is_sixel,
+                placeholder,
+            } => {
                 if cur_w + GRAPHIC_EMOTE_DISPLAY_WIDTH > max_width && !cur.is_empty() {
                     flush_line(&mut lines, &mut cur, &mut cur_w);
                 }
                 cur.push(ResolvedSegment::Graphic {
                     seq: seq.clone(),
                     is_sixel: *is_sixel,
+                    placeholder: *placeholder,
                 });
                 cur_w += GRAPHIC_EMOTE_DISPLAY_WIDTH;
             }
@@ -295,13 +346,18 @@ pub fn truncate_resolved_segments(
                     out.push(ResolvedSegment::Text(part));
                 }
             }
-            ResolvedSegment::Graphic { seq, is_sixel } => {
+            ResolvedSegment::Graphic {
+                seq,
+                is_sixel,
+                placeholder,
+            } => {
                 if used + GRAPHIC_EMOTE_DISPLAY_WIDTH > target {
                     break 'outer;
                 }
                 out.push(ResolvedSegment::Graphic {
                     seq: seq.clone(),
                     is_sixel: *is_sixel,
+                    placeholder: *placeholder,
                 });
                 used += GRAPHIC_EMOTE_DISPLAY_WIDTH;
             }
@@ -333,11 +389,11 @@ pub fn truncate_resolved_segments(
 ///
 /// - 表情前后**绝不额外插入空格**，紧密衔接前后文字
 /// - `style_text` 仅作用于普通文本片段，避免样式转义破坏图形序列
-/// - `paint_sixel_bg` 用于 TUI 选中高亮条，确保 Sixel 透明底透出选中背景色
+/// - 所有 Sixel 表情均前置隐身 2 列占位字符（`\x1b[8m<ch>\x1b[28m\x1b[u`），兼顾鼠标划选与 TUI 选中行透底背景
 pub fn render_segments_line<F>(
     segments: &[ResolvedSegment],
     use_color: bool,
-    paint_sixel_bg: bool,
+    _paint_sixel_bg: bool,
     mut style_text: F,
 ) -> RenderedLine
 where
@@ -353,15 +409,15 @@ where
                 visual_width += display_width(s);
                 text.push_str(&style_text(s));
             }
-            ResolvedSegment::Graphic { seq, is_sixel } => {
+            ResolvedSegment::Graphic {
+                seq,
+                is_sixel,
+                placeholder,
+            } => {
                 visual_width += GRAPHIC_EMOTE_DISPLAY_WIDTH;
                 if *is_sixel {
                     has_sixel = true;
-                    if paint_sixel_bg {
-                        text.push_str(&with_sixel_bg_spaces(seq));
-                    } else {
-                        text.push_str(seq);
-                    }
+                    text.push_str(&with_sixel_placeholder(seq, *placeholder));
                 } else {
                     text.push_str(seq);
                 }
@@ -430,6 +486,7 @@ mod tests {
             ResolvedSegment::Graphic {
                 seq: "\x1b[sSIXEL\x1b[u\x1b[2C".to_string(),
                 is_sixel: true,
+                placeholder: '🐶',
             }, // width 2 -> total 10
             ResolvedSegment::Text("五".to_string()), // width 2 -> wraps to line 2
         ];
@@ -458,6 +515,7 @@ mod tests {
             ResolvedSegment::Graphic {
                 seq: "\x1b[s\x1bP0;1;0q\"1;1;20;20\x1b\\\x1b[u\x1b[2C".to_string(),
                 is_sixel: true,
+                placeholder: '🐶',
             },
             ResolvedSegment::Text("吃瓜".to_string()),
         ];
@@ -465,13 +523,13 @@ mod tests {
         let rendered = render_segments_line(&segs, false, false, |s| s.to_string());
         assert_eq!(rendered.visual_width, 10); // 4 + 2 + 4
         assert!(rendered.has_sixel);
-        // 表情紧贴前后文字，中间无额外空格
+        // 表情紧贴前后文字，中间无额外空格，且内置隐身 2 列占位字符支持鼠标划选
         assert_eq!(
             rendered.text,
-            "哈哈\x1b[s\x1bP0;1;0q\"1;1;20;20\x1b\\\x1b[u\x1b[2C吃瓜"
+            "哈哈\x1b[s\x1b[8m🐶\x1b[28m\x1b[u\x1bP0;1;0q\"1;1;20;20\x1b\\\x1b[u\x1b[2C吃瓜"
         );
         let scrolling = rendered.into_scrolling_line("      ");
-        assert!(scrolling.starts_with("\n\x1b[1A      哈哈\x1b[s"));
+        assert!(scrolling.starts_with("\n\x1b[1A      哈哈\x1b[s\x1b[8m🐶\x1b[28m\x1b[u"));
 
         // 无 Sixel 的普通行不输出 \n\x1b[1A
         let plain = render_segments_line(
@@ -485,12 +543,54 @@ mod tests {
     }
 
     #[test]
+    fn sixel_placeholders_are_strictly_two_columns_wide() {
+        for name in [
+            "[doge]",
+            "[doge_金箍]",
+            "[委屈]",
+            "[笑哭]",
+            "[吃瓜]",
+            "[大笑]",
+            "[大哭]",
+            "[微笑]",
+            "[支持]",
+            "[思考]",
+            "[滑稽]",
+            "[藏狐]",
+            "[三花猫]",
+            "[给心心]",
+            "[鼓掌]",
+            "[生气]",
+            "[惊讶]",
+            "[OK]",
+            "[干杯]",
+            "[抱抱]",
+            "[辣眼睛]",
+            "[墨镜]",
+            "[星星眼]",
+            "[玫瑰]",
+            "[火]",
+            "[未知自定义表情]",
+        ] {
+            let ch = sixel_placeholder_for_emote(name);
+            assert_eq!(
+                UnicodeWidthChar::width(ch),
+                Some(2),
+                "placeholder {ch:?} for {name} must be strictly 2 columns wide"
+            );
+        }
+        assert_eq!(sixel_placeholder_for_emote("[委屈]"), '🥺');
+        assert_eq!(sixel_placeholder_for_emote("[doge]"), '🐶');
+    }
+
+    #[test]
     fn truncate_never_slices_graphic_emote_escape_sequence() {
         let segs = vec![
             ResolvedSegment::Text("测试".to_string()), // width 4
             ResolvedSegment::Graphic {
                 seq: "\x1b_Ga=T,f=100,c=2,r=1,q=2,m=0;AAAA\x1b\\".to_string(),
                 is_sixel: false,
+                placeholder: '😀',
             }, // width 2 -> cumulative 6
             ResolvedSegment::Text("后续文字".to_string()), // width 8 -> cumulative 14
         ];
@@ -513,6 +613,7 @@ mod tests {
             ResolvedSegment::Graphic {
                 seq: "\x1b[sSIXEL\x1b[u\x1b[2C".to_string(),
                 is_sixel: true,
+                placeholder: '🐶',
             },
         ];
         let wrapped = wrap_resolved_segments(&segs, 40);

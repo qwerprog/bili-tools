@@ -570,10 +570,13 @@ pub fn encode_sixel_inline(png_bytes: &[u8], cell: CellPixelSize) -> Option<Stri
     Some(inline)
 }
 
-/// 在已编码的内联 Sixel 序列前垫入两个背景空格再归位，使 TUI 选中行高亮背景能透出透明表情底部
-pub fn with_sixel_bg_spaces(sixel_inline: &str) -> String {
+/// 在已编码的内联 Sixel 序列步骤 1 (`\x1b[s`) 后、步骤 2 (`\x1bP...`) 前垫入一个隐身 2 列占位字符再归位：
+/// `\x1b[s\x1b[8m{placeholder}\x1b[28m\x1b[u\x1bP...\x1b\\\x1b[u\x1b[2C`
+/// - 使 `foot` 等终端用鼠标划选整行（含行尾表情）时能够连续选中占位字符并复制出对应 Emoji
+/// - SGR 8 仅隐藏前景字形并保留单元格背景色，TUI 选中高亮条依然可从透明表情底部透出
+pub fn with_sixel_placeholder(sixel_inline: &str, placeholder: char) -> String {
     if let Some(rest) = sixel_inline.strip_prefix("\x1b[s") {
-        format!("\x1b[s  \x1b[u{rest}")
+        format!("\x1b[s\x1b[8m{placeholder}\x1b[28m\x1b[u{rest}")
     } else {
         sixel_inline.to_string()
     }
@@ -753,10 +756,10 @@ pub(crate) mod tests {
         assert!(!seq.contains("\x1b[?25l"));
         assert!(!seq.contains("\x1b[?25h"));
 
-        // 带选中背景空格版本
-        let bg_seq = with_sixel_bg_spaces(&seq);
-        assert!(bg_seq.starts_with("\x1b[s  \x1b[u\x1bP0;1;0q"));
-        assert!(bg_seq.ends_with("\x1b\\\x1b[u\x1b[2C"));
+        // 带隐身 2 列占位字符版本（支持鼠标划选与选中背景透出）
+        let ph_seq = with_sixel_placeholder(&seq, '🐶');
+        assert!(ph_seq.starts_with("\x1b[s\x1b[8m🐶\x1b[28m\x1b[u\x1bP0;1;0q"));
+        assert!(ph_seq.ends_with("\x1b\\\x1b[u\x1b[2C"));
     }
 
     #[test]

@@ -3718,8 +3718,8 @@ mod tests {
             .iter()
             .find(|l| l.contains("\x1bP0;1;0q"))
             .expect("selected body line should include Sixel graphic");
-        // 选中行应使用背景空格占位 + 全宽高亮条，且视觉列宽严格等于 cols
-        assert!(body_line.contains("\x1b[s  \x1b[u\x1bP0;1;0q"));
+        // 选中行应使用隐身 2 列占位字符（支持鼠标划选与透出选中背景）+ 全宽高亮条，且视觉列宽严格等于 cols
+        assert!(body_line.contains("\x1b[s\x1b[8m🐶\x1b[28m\x1b[u\x1bP0;1;0q"));
         assert_eq!(display_width_ansi(body_line), cols);
     }
 
