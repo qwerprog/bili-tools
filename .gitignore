@@ -1,4 +1,6 @@
 /target
+/promo/
+/site/
 
 cookies.json
 stream_info.txt
