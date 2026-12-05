@@ -1,4 +1,10 @@
 /target
+/promo/
+/site/
+/pkg/aur/bili-tools/
+/pkg/aur/src/
+/pkg/aur/pkg/
+/pkg/aur/*.pkg.tar.*
 
 cookies.json
 stream_info.txt
