@@ -2484,15 +2484,26 @@ pub fn handle_video(cmd: VideoCommands) -> Result<()> {
                 ));
             }
 
-            let mut effective_tag = crate::api::upload::normalize_tags(&tag)?;
-            crate::api::upload::validate_archive_text(&desc, &dynamic)?;
-
-            let parsed_dtime = dtime.as_deref().map(parse_schedule_dtime).transpose()?;
             if let Some(ref q) = topic
                 && q.trim().is_empty()
             {
                 return Err(BiliLiveError::Input("活动/话题名称不能为空".to_string()));
             }
+            let mut effective_tag = if topic.is_some() {
+                crate::api::upload::validate_raw_tags_precheck(&tag)?;
+                String::new()
+            } else {
+                crate::api::upload::normalize_tags(&tag)?
+            };
+            crate::api::upload::validate_archive_text(&desc, &dynamic)?;
+            if let Some(ref c) = cover {
+                crate::api::upload::validate_cover_arg(c)?;
+            }
+            if let Some(ref c) = cover43 {
+                crate::api::upload::validate_cover_arg(c)?;
+            }
+
+            let parsed_dtime = dtime.as_deref().map(parse_schedule_dtime).transpose()?;
             // 公开发布属于有副作用的写操作：非交互模式下缺少 -y 时在任何网络请求前快速失败
             crate::cli::output::ensure_confirmable()?;
 
@@ -2521,8 +2532,10 @@ pub fn handle_video(cmd: VideoCommands) -> Result<()> {
                 })
                 .filter(|&id| id > 0);
             if let Some(ref rt) = resolved_topic {
+                let normalized =
+                    crate::api::upload::normalize_tags_preserving(&tag, &[rt.topic_name.as_str()])?;
                 effective_tag =
-                    crate::api::upload::ensure_topic_tag(&effective_tag, &rt.topic_name)?;
+                    crate::api::upload::ensure_topic_tag(&normalized, &rt.topic_name)?;
             }
 
             let mut prompt = format!(
@@ -2684,8 +2697,10 @@ pub fn handle_video(cmd: VideoCommands) -> Result<()> {
             crate::cli::output::ensure_confirmable()?;
 
             let cookies = crate::auth::ensure_csrf()?;
-            // 先校验目标稿件在创作中心可访问，避免上传数 GB 后才发现无权限编辑
+            // 先校验目标稿件在创作中心可访问且具备完整编辑元数据，避免上传数 GB 后才发现无权限或字段残缺
             let existing = crate::api::upload::get_studio_archive_view(&cookies, &video)?;
+            let meta =
+                crate::api::upload::validate_editable_archive_view(&existing, None, None, None)?;
             let existing_title = existing["archive"]["title"]
                 .as_str()
                 .unwrap_or(&video)
@@ -2721,16 +2736,13 @@ pub fn handle_video(cmd: VideoCommands) -> Result<()> {
             }
 
             let (res, total_parts) =
-                crate::api::upload::append_archive_parts(&cookies, &video, &new_parts)?;
+                crate::api::upload::append_archive_parts(&cookies, &existing, &new_parts)?;
             let bvid = res["bvid"]
                 .as_str()
                 .or_else(|| existing["archive"]["bvid"].as_str())
                 .unwrap_or("")
                 .to_string();
-            let aid = res["aid"]
-                .as_i64()
-                .or_else(|| existing["archive"]["aid"].as_i64())
-                .unwrap_or(0);
+            let aid = res["aid"].as_i64().unwrap_or(meta.aid);
 
             if is_json() {
                 print_json(&json!({
@@ -2783,19 +2795,17 @@ pub fn handle_video(cmd: VideoCommands) -> Result<()> {
             crate::cli::output::ensure_confirmable()?;
 
             let cookies = crate::auth::ensure_csrf()?;
-            // 上传前先校验稿件可编辑、允许替换且分P存在，避免上传完才失败
+            // 上传前先校验稿件可编辑、允许替换、元数据完整且分P存在，避免上传完才失败
             let existing = crate::api::upload::get_studio_archive_view(&cookies, &video)?;
-            crate::api::upload::ensure_replace_allowed(&existing)?;
+            let part_idx = part as usize;
+            let meta = crate::api::upload::validate_replaceable_archive_view(
+                &existing,
+                part_idx,
+                new_title.as_deref(),
+            )?;
             let arc = &existing["archive"];
             let existing_title = arc["title"].as_str().unwrap_or(&video).to_string();
             let bvid = arc["bvid"].as_str().unwrap_or(&video).to_string();
-            let parts = existing["videos"].as_array().map(|a| a.len()).unwrap_or(0);
-            let part_idx = part as usize;
-            if part_idx > parts {
-                return Err(BiliLiveError::Input(format!(
-                    "分P序号 {part} 超出范围（稿件共 {parts} P）"
-                )));
-            }
             let part_title = existing["videos"][part_idx - 1]["title"]
                 .as_str()
                 .unwrap_or("")
@@ -2831,7 +2841,7 @@ pub fn handle_video(cmd: VideoCommands) -> Result<()> {
 
             let outcome = crate::api::upload::replace_archive_part(
                 &cookies,
-                &video,
+                &existing,
                 part_idx,
                 &uploaded,
                 new_title.as_deref(),
@@ -2841,7 +2851,7 @@ pub fn handle_video(cmd: VideoCommands) -> Result<()> {
                 print_json(&json!({
                     "success": true,
                     "bvid": bvid,
-                    "aid": arc["aid"].as_i64().unwrap_or(0),
+                    "aid": meta.aid,
                     "title": outcome.title,
                     "title_changed": new_title.is_some(),
                     "part": outcome.part,
@@ -2903,10 +2913,9 @@ pub fn handle_video(cmd: VideoCommands) -> Result<()> {
                 .as_deref()
                 .map(crate::api::upload::validate_archive_title)
                 .transpose()?;
-            let mut validated_tag = tag
-                .as_deref()
-                .map(crate::api::upload::normalize_tags)
-                .transpose()?;
+            if let Some(ref raw_tag) = tag {
+                crate::api::upload::validate_raw_tags_precheck(raw_tag)?;
+            }
             crate::api::upload::validate_archive_text(
                 desc.as_deref().unwrap_or(""),
                 dynamic.as_deref().unwrap_or(""),
@@ -2916,11 +2925,22 @@ pub fn handle_video(cmd: VideoCommands) -> Result<()> {
             {
                 return Err(BiliLiveError::Input("活动/话题名称不能为空".to_string()));
             }
-            if let Some(ref c) = cover
-                && c.trim().is_empty()
+            if let Some(ref c) = cover {
+                if c.trim().is_empty() {
+                    return Err(BiliLiveError::Input(
+                        "16:9 主封面不能为空（清空 4:3 封面请使用 --cover43 \"\"）".to_string(),
+                    ));
+                }
+                crate::api::upload::validate_cover_arg(c)?;
+            }
+            if let Some(ref c) = cover43 {
+                crate::api::upload::validate_cover_arg(c)?;
+            }
+            if copyright == Some(2)
+                && matches!(source.as_deref(), Some(s) if s.trim().is_empty())
             {
                 return Err(BiliLiveError::Input(
-                    "16:9 主封面不能为空（清空 4:3 封面请使用 --cover43 \"\"）".to_string(),
+                    "转载稿件 (--copyright 2) 必须通过 --source 指定转载来源网址".to_string(),
                 ));
             }
 
@@ -2931,7 +2951,7 @@ pub fn handle_video(cmd: VideoCommands) -> Result<()> {
             if tid.is_some() {
                 changed_labels.push("分区");
             }
-            if validated_tag.is_some() {
+            if tag.is_some() {
                 changed_labels.push("标签");
             }
             if topic.is_some() || topic_id.is_some() || mission_id.is_some() {
@@ -2963,24 +2983,26 @@ pub fn handle_video(cmd: VideoCommands) -> Result<()> {
 
             let cookies = crate::auth::ensure_csrf()?;
             let existing = crate::api::upload::get_studio_archive_view(&cookies, &video)?;
+            let meta = crate::api::upload::validate_editable_archive_view(
+                &existing,
+                validated_title.as_deref(),
+                tid,
+                copyright,
+            )?;
             let arc = &existing["archive"];
             let existing_title = arc["title"].as_str().unwrap_or(&video).to_string();
             let bvid = arc["bvid"].as_str().unwrap_or(&video).to_string();
 
-            let effective_copyright = copyright
-                .map(u64::from)
-                .unwrap_or_else(|| arc["copyright"].as_u64().unwrap_or(1));
             let effective_source = source
                 .as_deref()
                 .unwrap_or_else(|| arc["source"].as_str().unwrap_or(""));
-            if effective_copyright == 2 && effective_source.trim().is_empty() {
+            if meta.copyright == 2 && effective_source.trim().is_empty() {
                 return Err(BiliLiveError::Input(
                     "转载稿件 (--copyright 2) 必须通过 --source 指定转载来源网址".to_string(),
                 ));
             }
 
-            let effective_tid_for_topic =
-                tid.or_else(|| arc["tid"].as_u64().and_then(|v| u32::try_from(v).ok()));
+            let effective_tid_for_topic = u32::try_from(meta.tid).ok();
             let resolved_topic = match topic {
                 Some(ref q) if !q.trim().is_empty() => {
                     user_info!("正在解析活动/话题「{}」...", q.trim());
@@ -2996,6 +3018,24 @@ pub fn handle_video(cmd: VideoCommands) -> Result<()> {
             let patch_mission_id = mission_id.or_else(|| {
                 resolved_topic.as_ref().map(|t| t.mission_id)
             });
+            let mut validated_tag = if let Some(ref raw_tag) = tag {
+                let mut protected: Vec<&str> = arc["tag"]
+                    .as_str()
+                    .unwrap_or("")
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && s.contains('，'))
+                    .collect();
+                if let Some(ref rt) = resolved_topic {
+                    protected.push(rt.topic_name.as_str());
+                }
+                Some(crate::api::upload::normalize_tags_preserving(
+                    raw_tag,
+                    &protected,
+                )?)
+            } else {
+                None
+            };
             if let Some(ref rt) = resolved_topic {
                 let base_tags = validated_tag
                     .as_deref()
@@ -3343,31 +3383,49 @@ pub fn handle_video(cmd: VideoCommands) -> Result<()> {
     Ok(())
 }
 
+const MIN_DTIME_OFFSET_SECS: i64 = 2 * 3_600;
+const MAX_DTIME_OFFSET_SECS: i64 = 15 * 86_400;
+
 fn parse_schedule_dtime(raw: &str) -> Result<i64> {
+    parse_schedule_dtime_at(raw, chrono::Utc::now().timestamp())
+}
+
+fn parse_schedule_dtime_at(raw: &str, now_ts: i64) -> Result<i64> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(BiliLiveError::Input("--dtime 不能为空".to_string()));
     }
-    let now_ts = chrono::Utc::now().timestamp();
+
+    let add_relative = |offset: u64| -> Result<i64> {
+        i64::try_from(offset)
+            .ok()
+            .and_then(|o| now_ts.checked_add(o))
+            .ok_or_else(|| {
+                BiliLiveError::Input(
+                    "B 站定时发布时间 (--dtime) 不能晚于当前时间 15 天".to_string(),
+                )
+            })
+    };
 
     let target_ts = if let Some(rel) = trimmed.strip_prefix('+') {
         let offset = parse_relative_secs(rel)?;
-        now_ts + offset as i64
+        add_relative(offset)?
     } else if trimmed.chars().all(|c| c.is_ascii_digit()) {
         trimmed
             .parse::<i64>()
             .map_err(|e| BiliLiveError::Input(format!("无效的 Unix 时间戳 '{trimmed}': {e}")))?
     } else {
         let offset = parse_relative_secs(trimmed)?;
-        now_ts + offset as i64
+        add_relative(offset)?
     };
 
-    if target_ts < now_ts + 7200 {
+    let delta = i128::from(target_ts) - i128::from(now_ts);
+    if delta < i128::from(MIN_DTIME_OFFSET_SECS) {
         return Err(BiliLiveError::Input(
             "B 站定时发布时间 (--dtime) 需至少晚于当前时间 2 小时以上".to_string(),
         ));
     }
-    if target_ts > now_ts + 15 * 86_400 {
+    if delta > i128::from(MAX_DTIME_OFFSET_SECS) {
         return Err(BiliLiveError::Input(
             "B 站定时发布时间 (--dtime) 不能晚于当前时间 15 天".to_string(),
         ));
@@ -3382,10 +3440,9 @@ fn parse_relative_secs(s: &str) -> Result<u64> {
         if ch.is_ascii_digit() {
             num_buf.push(ch);
         } else {
-            let n: u64 = num_buf
-                .parse()
-                .map_err(|_| BiliLiveError::Input(format!("无效的相对时长 '{s}'")))?;
-            num_buf.clear();
+            if num_buf.is_empty() {
+                return Err(BiliLiveError::Input(format!("无效的相对时长 '{s}'")));
+            }
             let mult = match ch.to_ascii_lowercase() {
                 'd' => 86_400,
                 'h' => 3_600,
@@ -3397,6 +3454,8 @@ fn parse_relative_secs(s: &str) -> Result<u64> {
                     )));
                 }
             };
+            let n: u64 = num_buf.parse().unwrap_or(u64::MAX);
+            num_buf.clear();
             total = total.saturating_add(n.saturating_mul(mult));
         }
     }
@@ -3576,5 +3635,72 @@ mod tests {
             select_subtitle_track(&[], Some("zh-Hans")).unwrap_err(),
             BiliLiveError::Input(_)
         ));
+    }
+
+    #[test]
+    fn test_parse_schedule_dtime_boundaries_and_overflow_safety() {
+        let now = 1_700_000_000i64;
+        assert_eq!(parse_schedule_dtime_at("+2h", now).unwrap(), now + 7_200);
+        assert_eq!(parse_schedule_dtime_at("2h", now).unwrap(), now + 7_200);
+        assert_eq!(
+            parse_schedule_dtime_at("+15d", now).unwrap(),
+            now + 15 * 86_400
+        );
+        assert_eq!(
+            parse_schedule_dtime_at(&(now + 7_200).to_string(), now).unwrap(),
+            now + 7_200
+        );
+
+        let too_soon = parse_schedule_dtime_at("+7199s", now).unwrap_err();
+        assert!(too_soon.to_string().contains("2 小时"));
+
+        for over_15d in [
+            "+15d1s",
+            "16d",
+            "+9223372036854775807s",
+            "9223372036854775807s",
+            "9223372036854775807",
+            "+18446744073709551615s",
+            "18446744073709551615s",
+            "+106751991167300d",
+            "106751991167300d",
+            "+99999999999999999999999999d",
+            "+0d99999999999999999999999999s",
+        ] {
+            let err = parse_schedule_dtime_at(over_15d, now).unwrap_err();
+            assert!(
+                matches!(err, BiliLiveError::Input(_)),
+                "expected Input error for {over_15d}, got {err:?}"
+            );
+            assert!(
+                err.to_string().contains("15 天"),
+                "expected >15d message for {over_15d}, got {err}"
+            );
+        }
+
+        // Near i64::MAX without saturating_add false-positive, plus i64::MAX + 1 Unix timestamp
+        let near_max_err =
+            parse_schedule_dtime_at("9223372036854775807", i64::MAX - 100).unwrap_err();
+        assert!(near_max_err.to_string().contains("2 小时"));
+
+        for invalid in [
+            "",
+            "   ",
+            "+",
+            "+d",
+            "-4h",
+            "+5w",
+            "+4h30",
+            "+0s",
+            "9223372036854775808",
+        ] {
+            assert!(
+                matches!(
+                    parse_schedule_dtime_at(invalid, now).unwrap_err(),
+                    BiliLiveError::Input(_)
+                ),
+                "expected Input error for {invalid:?}"
+            );
+        }
     }
 }

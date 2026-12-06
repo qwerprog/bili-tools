@@ -2227,7 +2227,7 @@ fn t5_biliup_upload_append_studio_live_record_danmaku_and_sub_replies() {
     server.reset_requests();
     let p1s = p1.to_str().unwrap();
     let long_desc = "简".repeat(2001);
-    let long_tag = "标".repeat(21);
+    let long_tag = "标".repeat(81); // > MAX_TAG_CHARS (80)
     let required = ["--tid", "231", "--tag", "广播剧"];
     let bad_cases: Vec<Vec<&str>> = vec![
         vec!["--copyright", "2"],
@@ -2241,9 +2241,74 @@ fn t5_biliup_upload_append_studio_live_record_danmaku_and_sub_replies() {
         argv.extend_from_slice(extra);
         env.run_bt(&argv).assert_json_err(Some("Input"));
     }
-    // Per-tag length limit
+    // Overflow / huge relative --dtime offsets must report >15d Input error without panicking or wrapping
+    for overflow_dtime in [
+        "+9223372036854775807s",
+        "9223372036854775807s",
+        "+99999999999999999d",
+        "99999999999999999d",
+    ] {
+        let err_json = env
+            .run_bt(&[
+                "--json",
+                "-y",
+                "video",
+                "upload",
+                p1s,
+                "--tid",
+                "231",
+                "--tag",
+                "广播剧",
+                "--dtime",
+                overflow_dtime,
+            ])
+            .assert_json_err(Some("Input"));
+        assert!(
+            err_json["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("15 天"),
+            "expected >15d message for {overflow_dtime}, got {err_json}"
+        );
+    }
+    // Per-tag length limit (> 80 chars fails fast with Input)
     env.run_bt(&[
         "--json", "-y", "video", "upload", p1s, "--tid", "231", "--tag", &long_tag,
+    ])
+    .assert_json_err(Some("Input"));
+    // Missing local --cover / --cover43 fails fast before topic search or cover upload (0 network requests)
+    let missing_cover = env.work_dir().join("no_such_cover.png");
+    let missing_cover_s = missing_cover.to_str().unwrap();
+    env.run_bt(&[
+        "--json",
+        "-y",
+        "video",
+        "upload",
+        p1s,
+        "--tid",
+        "231",
+        "--tag",
+        "广播剧",
+        "--topic",
+        "影视神仙剪刀手",
+        "--cover",
+        missing_cover_s,
+    ])
+    .assert_json_err(Some("Input"));
+    env.run_bt(&[
+        "--json",
+        "-y",
+        "video",
+        "upload",
+        p1s,
+        "--tid",
+        "231",
+        "--tag",
+        "广播剧",
+        "--cover",
+        cover_png.to_str().unwrap(),
+        "--cover43",
+        missing_cover_s,
     ])
     .assert_json_err(Some("Input"));
     // --tid / --tag are required (no silent 171 / "视频,日常" defaults)
@@ -2353,7 +2418,8 @@ fn t5_biliup_upload_append_studio_live_record_danmaku_and_sub_replies() {
     assert_eq!(add_body["mission_id"], 4071918);
     assert_eq!(add_body["tag"], "影视神仙剪刀手,Rust,录播");
 
-    // 3. Append new part to existing archive (biliup append parity)
+    // 3. Append new part to existing archive (biliup append parity; single archive/view fetch)
+    server.reset_requests();
     let app_json = env
         .run_bt(&[
             "--json",
@@ -2369,6 +2435,181 @@ fn t5_biliup_upload_append_studio_live_record_danmaku_and_sub_replies() {
     assert_eq!(app_json["bvid"], "BV1uJ411r7hL");
     assert_eq!(app_json["appended_count"], 1);
     assert_eq!(app_json["total_parts"], 3);
+    assert_eq!(
+        server
+            .requests()
+            .iter()
+            .filter(|r| r.method == "GET" && r.path == "/x/vupre/web/archive/view")
+            .count(),
+        1,
+        "append must fetch archive/view only once"
+    );
+
+    // 3a. Replace existing archive part (single archive/view fetch) + early archive detail guards
+    server.reset_requests();
+    let rep_json = env
+        .run_bt(&[
+            "--json",
+            "-y",
+            "video",
+            "replace",
+            "BV1uJ411r7hL",
+            p3.to_str().unwrap(),
+            "-p",
+            "2",
+            "-t",
+            "替换P2后的标题",
+        ])
+        .assert_json_ok();
+    assert_eq!(rep_json["bvid"], "BV1uJ411r7hL");
+    assert_eq!(rep_json["part"], 2);
+    assert_eq!(rep_json["total_parts"], 2);
+    assert_eq!(rep_json["old_filename"], "orig_p2");
+    assert_eq!(rep_json["title"], "替换P2后的标题");
+    assert_eq!(
+        server
+            .requests()
+            .iter()
+            .filter(|r| r.method == "GET" && r.path == "/x/vupre/web/archive/view")
+            .count(),
+        1,
+        "replace must fetch archive/view only once"
+    );
+
+    // Append / Replace must reject incomplete archive/view (e.g. empty videos or missing tid) BEFORE UPOS upload
+    for bad_view in [
+        json!({
+            "code": 0,
+            "message": "0",
+            "data": {
+                "archive": { "aid": 79677524i64, "bvid": "BV1uJ411r7hL", "title": "残缺分P", "tid": 171, "copyright": 1 },
+                "videos": []
+            }
+        }),
+        json!({
+            "code": 0,
+            "message": "0",
+            "data": {
+                "archive": { "aid": 79677524i64, "bvid": "BV1uJ411r7hL", "title": "残缺分区", "copyright": 1 },
+                "videos": [{ "filename": "orig_p1", "title": "P1", "desc": "", "cid": 10001 }]
+            }
+        }),
+    ] {
+        server.reset_requests();
+        server.set_transient_fault(
+            "/x/vupre/web/archive/view",
+            FaultConfig::json(bad_view.clone()),
+            0,
+        );
+        env.run_bt(&[
+            "--json",
+            "-y",
+            "video",
+            "append",
+            "BV1uJ411r7hL",
+            p3.to_str().unwrap(),
+        ])
+        .assert_json_err(Some("Parse"));
+        let append_reqs = server.requests();
+        assert_eq!(append_reqs.len(), 1, "append must fail before UPOS preupload");
+        assert_eq!(append_reqs[0].path, "/x/vupre/web/archive/view");
+
+        server.reset_requests();
+        server.set_transient_fault("/x/vupre/web/archive/view", FaultConfig::json(bad_view), 0);
+        env.run_bt(&[
+            "--json",
+            "-y",
+            "video",
+            "replace",
+            "BV1uJ411r7hL",
+            p3.to_str().unwrap(),
+        ])
+        .assert_json_err(Some("Parse"));
+        let replace_reqs = server.requests();
+        assert_eq!(
+            replace_reqs.len(),
+            1,
+            "replace must fail before UPOS preupload"
+        );
+        assert_eq!(replace_reqs[0].path, "/x/vupre/web/archive/view");
+    }
+
+    // Broken empty-filename slot in archive/view: rejected before UPOS upload for append and replace -p 2,
+    // while replace -p 1 (replacing the broken slot itself) succeeds cleanly
+    let broken_slot_view = json!({
+        "code": 0,
+        "message": "0",
+        "data": {
+            "archive": {
+                "aid": 79677524i64,
+                "bvid": "BV1uJ411r7hL",
+                "title": "P1转码异常稿件",
+                "tid": 171,
+                "copyright": 1,
+                "tag": "录播"
+            },
+            "videos": [
+                { "filename": "", "title": "P1 失败", "desc": "", "cid": 0 },
+                { "filename": "orig_p2", "title": "P2 正常", "desc": "", "cid": 10002 }
+            ]
+        }
+    });
+    server.reset_requests();
+    server.set_transient_fault(
+        "/x/vupre/web/archive/view",
+        FaultConfig::json(broken_slot_view.clone()),
+        0,
+    );
+    env.run_bt(&[
+        "--json",
+        "-y",
+        "video",
+        "append",
+        "BV1uJ411r7hL",
+        p3.to_str().unwrap(),
+    ])
+    .assert_json_err(Some("Parse"));
+    assert_eq!(server.requests().len(), 1);
+
+    server.reset_requests();
+    server.set_transient_fault(
+        "/x/vupre/web/archive/view",
+        FaultConfig::json(broken_slot_view.clone()),
+        0,
+    );
+    env.run_bt(&[
+        "--json",
+        "-y",
+        "video",
+        "replace",
+        "BV1uJ411r7hL",
+        p3.to_str().unwrap(),
+        "-p",
+        "2",
+    ])
+    .assert_json_err(Some("Parse"));
+    assert_eq!(server.requests().len(), 1);
+
+    server.reset_requests();
+    server.set_transient_fault(
+        "/x/vupre/web/archive/view",
+        FaultConfig::json(broken_slot_view),
+        0,
+    );
+    let repair_p1 = env
+        .run_bt(&[
+            "--json",
+            "-y",
+            "video",
+            "replace",
+            "BV1uJ411r7hL",
+            p3.to_str().unwrap(),
+            "-p",
+            "1",
+        ])
+        .assert_json_ok();
+    assert_eq!(repair_p1["part"], 1);
+    assert_eq!(repair_p1["old_filename"], "");
 
     // 3b. Edit existing archive metadata (fail-fast + confirmation + full patch)
     server.reset_requests();
@@ -2378,6 +2619,42 @@ fn t5_biliup_upload_append_studio_live_record_danmaku_and_sub_replies() {
         .assert_json_err(Some("Input"));
     env.run_bt(&["--json", "video", "edit", "BV1uJ411r7hL", "--cover", ""])
         .assert_json_err(Some("Input"));
+    env.run_bt(&[
+        "--json",
+        "-y",
+        "video",
+        "edit",
+        "BV1uJ411r7hL",
+        "--topic",
+        "影视未来星企划",
+        "--cover",
+        missing_cover_s,
+    ])
+    .assert_json_err(Some("Input"));
+    env.run_bt(&[
+        "--json",
+        "-y",
+        "video",
+        "edit",
+        "BV1uJ411r7hL",
+        "--cover",
+        cover_png.to_str().unwrap(),
+        "--cover43",
+        missing_cover_s,
+    ])
+    .assert_json_err(Some("Input"));
+    env.run_bt(&[
+        "--json",
+        "-y",
+        "video",
+        "edit",
+        "BV1uJ411r7hL",
+        "--copyright",
+        "2",
+        "--source",
+        "   ",
+    ])
+    .assert_json_err(Some("Input"));
     // Requires -y in --json mode, failing before archive view / topic search
     env.run_bt(&[
         "--json",
@@ -2398,6 +2675,40 @@ fn t5_biliup_upload_append_studio_live_record_danmaku_and_sub_replies() {
     ])
     .assert_json_err(Some("Input"));
     assert!(server.requests().is_empty());
+
+    // Edit must reject missing copyright in archive/view BEFORE topic lookup or cover upload
+    server.reset_requests();
+    server.set_transient_fault(
+        "/x/vupre/web/archive/view",
+        FaultConfig::json(json!({
+            "code": 0,
+            "message": "0",
+            "data": {
+                "archive": { "aid": 79677524i64, "bvid": "BV1uJ411r7hL", "title": "残缺版权", "tid": 171 },
+                "videos": [{ "filename": "orig_p1", "title": "P1", "desc": "", "cid": 10001 }]
+            }
+        })),
+        0,
+    );
+    env.run_bt(&[
+        "--json",
+        "-y",
+        "video",
+        "edit",
+        "BV1uJ411r7hL",
+        "--topic",
+        "影视未来星企划",
+        "--cover",
+        cover_png.to_str().unwrap(),
+    ])
+    .assert_json_err(Some("Parse"));
+    let missing_cp_reqs = server.requests();
+    assert_eq!(
+        missing_cp_reqs.len(),
+        1,
+        "edit must fail before topic search and cover upload when archive/view lacks copyright"
+    );
+    assert_eq!(missing_cp_reqs[0].path, "/x/vupre/web/archive/view");
 
     server.reset_requests();
     let cover43_png = env.work_dir().join("edit_cover43.png");
@@ -2500,6 +2811,84 @@ fn t5_biliup_upload_append_studio_live_record_danmaku_and_sub_replies() {
         "影视神仙剪刀手",
     ])
     .assert_json_err(Some("Api"));
+
+    // 3e. >20-char official topics (22 & 25 chars, including Chinese comma) work in --topic + --tag AND subsequent --tag-only edits
+    server.set_transient_fault(
+        "/x/vupre/web/topic/search",
+        FaultConfig::json(json!({
+            "code": 0,
+            "message": "0",
+            "data": {
+                "result": {
+                    "topics": [{
+                        "id": 36118i64,
+                        "name": "《Minecraft》13周年，讲讲你与方块的故事",
+                        "mission_id": 0i64,
+                        "description": "MC周年话题"
+                    }]
+                }
+            }
+        })),
+        0,
+    );
+    let long_topic_edit = env
+        .run_bt(&[
+            "--json",
+            "-y",
+            "video",
+            "edit",
+            "BV1uJ411r7hL",
+            "--topic",
+            "《Minecraft》13周年，讲讲你与方块的故事",
+            "--tag",
+            "《Minecraft》13周年，讲讲你与方块的故事,sheherherherspathway二创,MC",
+        ])
+        .assert_json_ok();
+    assert_eq!(long_topic_edit["topic_id"], 36118);
+    assert_eq!(
+        long_topic_edit["tag"],
+        "《Minecraft》13周年，讲讲你与方块的故事,sheherherherspathway二创,MC"
+    );
+
+    // Subsequent --tag-only edit on an archive whose existing tag contains a Chinese-comma official topic preserves it across all 10 tags
+    server.set_transient_fault(
+        "/x/vupre/web/archive/view",
+        FaultConfig::json(json!({
+            "code": 0,
+            "message": "0",
+            "data": {
+                "archive": {
+                    "aid": 79677524i64,
+                    "bvid": "BV1uJ411r7hL",
+                    "title": "已绑MC周年话题稿件",
+                    "tid": 17,
+                    "copyright": 1,
+                    "topic_id": 36118i64,
+                    "tag": "《Minecraft》13周年，讲讲你与方块的故事,MC,实况"
+                },
+                "videos": [
+                    { "filename": "orig_p1", "title": "P1", "desc": "", "cid": 10001 }
+                ]
+            }
+        })),
+        0,
+    );
+    let followup_tag_edit = env
+        .run_bt(&[
+            "--json",
+            "-y",
+            "video",
+            "edit",
+            "BV1uJ411r7hL",
+            "--tag",
+            "《Minecraft》13周年，讲讲你与方块的故事,sheherherherspathway二创,3,4,5,6,7,8,9,10",
+        ])
+        .assert_json_ok();
+    assert_eq!(followup_tag_edit["topic_id"], 36118);
+    assert_eq!(
+        followup_tag_edit["tag"],
+        "《Minecraft》13周年，讲讲你与方块的故事,sheherherherspathway二创,3,4,5,6,7,8,9,10"
+    );
 
     // 4. Creative Center Studio list & show (biliup list / show parity)
     env.run_bt(&["video", "studio", "ls", "--status", "pubing"])

@@ -637,14 +637,15 @@ pub fn upload_single_video_file(
     })
 }
 
-/// 上传本地图片作为视频封面（若传入已是 http/https URL 则原样返回）
-pub fn upload_cover_image(cookies: &Cookies, cover_arg: &str) -> Result<String> {
+/// 本地校验封面参数：空白或 http(s) URL 直接放行；本地路径须为非空常规文件且不超过 20MB
+pub fn validate_cover_arg(cover_arg: &str) -> Result<()> {
     let trimmed = cover_arg.trim();
     if trimmed.is_empty() {
-        return Ok(String::new());
+        return Ok(());
     }
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        return Ok(trimmed.to_string());
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return Ok(());
     }
 
     let path = Path::new(trimmed);
@@ -662,6 +663,22 @@ pub fn upload_cover_image(cookies: &Cookies, cover_arg: &str) -> Result<String> 
             path.display()
         )));
     }
+    Ok(())
+}
+
+/// 上传本地图片作为视频封面（若传入已是 http/https URL 则原样返回）
+pub fn upload_cover_image(cookies: &Cookies, cover_arg: &str) -> Result<String> {
+    let trimmed = cover_arg.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return Ok(trimmed.to_string());
+    }
+
+    validate_cover_arg(trimmed)?;
+    let path = Path::new(trimmed);
 
     let bytes = std::fs::read(path)?;
     let mime = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
@@ -707,13 +724,109 @@ pub fn upload_cover_image(cookies: &Cookies, cover_arg: &str) -> Result<String> 
     Ok(cover_url.to_string())
 }
 
-/// 校验并归一化逗号分隔的投稿标签（最多 10 个）
-pub fn normalize_tags(raw: &str) -> Result<String> {
-    let tags: Vec<&str> = raw
+fn validate_single_tag_len(tag: &str) -> Result<()> {
+    if tag.chars().count() > MAX_TAG_CHARS {
+        return Err(BiliLiveError::Input(format!(
+            "单个标签不能超过 {MAX_TAG_CHARS} 字：「{tag}」"
+        )));
+    }
+    Ok(())
+}
+
+fn is_tag_delim(ch: char) -> bool {
+    ch == ',' || ch == '，'
+}
+
+fn match_protected_tag_prefix<'a>(rest: &'a str, protected: &[&str]) -> Option<&'a str> {
+    for &pat in protected {
+        if pat.is_empty() {
+            continue;
+        }
+        let mut rest_chars = rest.chars();
+        let mut matched = true;
+        for pc in pat.chars() {
+            match rest_chars.next() {
+                Some(rc) if rc == pc || rc.eq_ignore_ascii_case(&pc) => {}
+                _ => {
+                    matched = false;
+                    break;
+                }
+            }
+        }
+        if !matched {
+            continue;
+        }
+        let after = rest_chars.as_str();
+        let after_trimmed = after.trim_start();
+        if after_trimmed.is_empty() || after_trimmed.starts_with(is_tag_delim) {
+            let matched_len = rest.len() - after.len();
+            return Some(&rest[..matched_len]);
+        }
+    }
+    None
+}
+
+/// 发起网络请求前的标签快速预检（即使含中文逗号待结合原稿件/话题消歧，也能在 0 请求下拦截空标签、超长片段与 >10 个英文逗号标签）
+pub fn validate_raw_tags_precheck(raw: &str) -> Result<()> {
+    if !raw.contains('，') {
+        normalize_tags(raw)?;
+        return Ok(());
+    }
+    let split_all: Vec<&str> = raw
         .split([',', '，'])
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .collect();
+    if split_all.is_empty() {
+        return Err(BiliLiveError::Input(
+            "至少需要提供 1 个非空视频标签 (--tag)".to_string(),
+        ));
+    }
+    for seg in &split_all {
+        validate_single_tag_len(seg)?;
+    }
+    let ascii_count = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .count();
+    if ascii_count > 10 {
+        return Err(BiliLiveError::Input(format!(
+            "B 站单个稿件最多支持 10 个标签，当前提供了 {ascii_count} 个"
+        )));
+    }
+    Ok(())
+}
+
+/// 校验并归一化逗号分隔的投稿标签（最多 10 个），同时保留 `protected_tags` 中已知含中文逗号的话题标签完整不拆
+pub fn normalize_tags_preserving(raw: &str, protected_tags: &[&str]) -> Result<String> {
+    let mut protected: Vec<&str> = protected_tags
+        .iter()
+        .map(|s| s.trim_matches(|c: char| c.is_whitespace() || is_tag_delim(c)))
+        .filter(|s| !s.is_empty() && s.contains('，'))
+        .collect();
+    protected.sort_by_key(|b| std::cmp::Reverse(b.chars().count()));
+
+    let mut tags: Vec<&str> = Vec::new();
+    let mut rest = raw;
+    while !rest.is_empty() {
+        rest = rest.trim_start_matches(|c: char| c.is_whitespace() || is_tag_delim(c));
+        if rest.is_empty() {
+            break;
+        }
+        if let Some(matched) = match_protected_tag_prefix(rest, &protected) {
+            tags.push(matched.trim());
+            rest = &rest[matched.len()..];
+        } else {
+            let end = rest.find(is_tag_delim).unwrap_or(rest.len());
+            let seg = rest[..end].trim();
+            if !seg.is_empty() {
+                tags.push(seg);
+            }
+            rest = &rest[end..];
+        }
+    }
+
     if tags.is_empty() {
         return Err(BiliLiveError::Input(
             "至少需要提供 1 个非空视频标签 (--tag)".to_string(),
@@ -725,16 +838,19 @@ pub fn normalize_tags(raw: &str) -> Result<String> {
             tags.len()
         )));
     }
-    if let Some(long) = tags.iter().find(|t| t.chars().count() > MAX_TAG_CHARS) {
-        return Err(BiliLiveError::Input(format!(
-            "单个标签不能超过 {MAX_TAG_CHARS} 字：「{long}」"
-        )));
+    for t in &tags {
+        validate_single_tag_len(t)?;
     }
     Ok(tags.join(","))
 }
 
-/// 单个投稿标签的最大字数
-pub const MAX_TAG_CHARS: usize = 20;
+/// 校验并归一化逗号分隔的投稿标签（最多 10 个）
+pub fn normalize_tags(raw: &str) -> Result<String> {
+    normalize_tags_preserving(raw, &[])
+}
+
+/// 单个投稿标签的本地预校验最大字数（兼容超过 20 字的官方活动/话题标签）
+pub const MAX_TAG_CHARS: usize = 80;
 /// 稿件简介最大字数
 pub const MAX_DESC_CHARS: usize = 2000;
 /// 粉丝动态文案最大字数
@@ -757,17 +873,32 @@ pub fn validate_archive_text(desc: &str, dynamic: &str) -> Result<()> {
     Ok(())
 }
 
-/// 确保活动话题名出现在标签列表中（若尚不存在则置顶插入首位，同时遵守最多 10 个标签限制）
+/// 确保活动话题名出现在以英文逗号分隔的标签列表中（若尚不存在则置顶插入首位，同时遵守标签数量与单标签长度限制）
 pub fn ensure_topic_tag(existing_tags: &str, topic_name: &str) -> Result<String> {
-    let topic = topic_name.trim();
-    if topic.is_empty() {
-        return normalize_tags(existing_tags);
-    }
     let mut tags: Vec<&str> = existing_tags
-        .split([',', '，'])
+        .split(',')
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .collect();
+    for t in &tags {
+        validate_single_tag_len(t)?;
+    }
+    let topic = topic_name.trim();
+    if topic.is_empty() {
+        if tags.is_empty() {
+            return Err(BiliLiveError::Input(
+                "至少需要提供 1 个非空视频标签 (--tag)".to_string(),
+            ));
+        }
+        if tags.len() > 10 {
+            return Err(BiliLiveError::Input(format!(
+                "B 站单个稿件最多支持 10 个标签，当前提供了 {} 个",
+                tags.len()
+            )));
+        }
+        return Ok(tags.join(","));
+    }
+    validate_single_tag_len(topic)?;
     if tags.iter().any(|t| t.eq_ignore_ascii_case(topic)) {
         if tags.len() > 10 {
             return Err(BiliLiveError::Input(format!(
@@ -1171,6 +1302,134 @@ pub struct EditOutcome {
     pub mission_id: i64,
 }
 
+/// 创作中心稿件详情通过编辑前置校验后提取的核心元数据
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EditableArchiveMeta {
+    pub aid: i64,
+    pub tid: u64,
+    pub copyright: u64,
+    pub video_count: usize,
+}
+
+fn resolve_archive_tid(arc: &Value, tid_override: Option<u32>) -> Result<u64> {
+    match tid_override {
+        Some(0) => Err(BiliLiveError::Input("投稿分区 tid 必须大于 0".to_string())),
+        Some(t) => Ok(u64::from(t)),
+        None => arc["tid"].as_u64().filter(|&v| v > 0).ok_or_else(|| {
+            BiliLiveError::Parse("原稿件详情缺少分区 tid，已中止以免误改分区".to_string())
+        }),
+    }
+}
+
+fn resolve_archive_copyright(arc: &Value, copyright_override: Option<u8>) -> Result<u64> {
+    match copyright_override {
+        Some(c @ (1 | 2)) => Ok(u64::from(c)),
+        Some(_) => Err(BiliLiveError::Input(
+            "--copyright 仅支持 1 (自制) 或 2 (转载)".to_string(),
+        )),
+        None => arc["copyright"]
+            .as_u64()
+            .filter(|&v| v > 0)
+            .ok_or_else(|| {
+                BiliLiveError::Parse(
+                    "原稿件详情缺少版权类型 copyright，已中止以免误改版权".to_string(),
+                )
+            }),
+    }
+}
+
+fn resolve_archive_title(arc: &Value, title_override: Option<&str>) -> Result<String> {
+    match title_override {
+        Some(t) => validate_archive_title(t),
+        None => arc["title"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .map(ToString::to_string)
+            .ok_or_else(|| {
+                BiliLiveError::Parse(
+                    "原稿件详情缺少有效标题 title，已中止以免误改标题".to_string(),
+                )
+            }),
+    }
+}
+
+fn validate_archive_videos(view: &Value, replacing_part: Option<usize>) -> Result<usize> {
+    let arr = view["videos"]
+        .as_array()
+        .filter(|a| !a.is_empty())
+        .ok_or_else(|| BiliLiveError::Parse("原稿件详情缺少有效视频分P列表".to_string()))?;
+    let total = arr.len();
+    if let Some(part) = replacing_part
+        && (part == 0 || part > total)
+    {
+        return Err(BiliLiveError::Input(format!(
+            "分P序号 {part} 超出范围（稿件共 {total} P）"
+        )));
+    }
+    for (idx, v) in arr.iter().enumerate() {
+        if !v.is_object() {
+            return Err(BiliLiveError::Parse(
+                "原稿件详情中的视频分P项格式无效".to_string(),
+            ));
+        }
+        if replacing_part == Some(idx + 1) {
+            continue;
+        }
+        let has_filename = v["filename"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty());
+        if !has_filename {
+            return Err(BiliLiveError::Parse(
+                "原稿件详情中的视频分P缺少有效 filename".to_string(),
+            ));
+        }
+    }
+    Ok(total)
+}
+
+/// 校验创作中心稿件详情是否具备编辑所需的核心元数据（`aid`、有效 `videos`、`title`、`tid`、`copyright`），
+/// 供 append / edit 在确认提示、话题解析、封面上传或视频上传之前提前拦截残缺响应。
+pub fn validate_editable_archive_view(
+    view: &Value,
+    title_override: Option<&str>,
+    tid_override: Option<u32>,
+    copyright_override: Option<u8>,
+) -> Result<EditableArchiveMeta> {
+    let arc = &view["archive"];
+    let aid = archive_aid(arc)?;
+    let video_count = validate_archive_videos(view, None)?;
+    let _ = resolve_archive_title(arc, title_override)?;
+    let tid = resolve_archive_tid(arc, tid_override)?;
+    let copyright = resolve_archive_copyright(arc, copyright_override)?;
+    Ok(EditableArchiveMeta {
+        aid,
+        tid,
+        copyright,
+        video_count,
+    })
+}
+
+/// 校验创作中心稿件详情是否满足视频替换前置条件（`replace_check`、`aid`、分P范围、非替换槽位的 `filename`、`title`、`tid`、`copyright`）
+pub fn validate_replaceable_archive_view(
+    view: &Value,
+    part: usize,
+    title_override: Option<&str>,
+) -> Result<EditableArchiveMeta> {
+    ensure_replace_allowed(view)?;
+    let arc = &view["archive"];
+    let aid = archive_aid(arc)?;
+    let video_count = validate_archive_videos(view, Some(part))?;
+    let _ = resolve_archive_title(arc, title_override)?;
+    let tid = resolve_archive_tid(arc, None)?;
+    let copyright = resolve_archive_copyright(arc, None)?;
+    Ok(EditableArchiveMeta {
+        aid,
+        tid,
+        copyright,
+        video_count,
+    })
+}
+
 /// 基于原稿件元数据构造编辑载荷；`patch` 中为 `Some` 的字段会覆盖原值，其余保持不变
 fn build_edit_payload(
     cookies: &Cookies,
@@ -1179,28 +1438,27 @@ fn build_edit_payload(
     videos: Vec<Value>,
     patch: &ArchiveEditPatch,
 ) -> Result<Value> {
-    // 分区与版权类型若原稿件详情缺失则直接报错，避免静默回退到默认值改掉稿件分区/版权
-    let tid = match patch.tid {
-        Some(t) => u64::from(t),
-        None => arc["tid"].as_u64().filter(|&v| v > 0).ok_or_else(|| {
-            BiliLiveError::Parse("原稿件详情缺少分区 tid，已中止以免误改分区".to_string())
-        })?,
-    };
-    let copyright = match patch.copyright {
-        Some(c) => u64::from(c),
-        None => arc["copyright"]
-            .as_u64()
-            .filter(|&v| v > 0)
-            .ok_or_else(|| {
-                BiliLiveError::Parse(
-                    "原稿件详情缺少版权类型 copyright，已中止以免误改版权".to_string(),
-                )
-            })?,
-    };
-    let title = patch
-        .title
-        .as_deref()
-        .unwrap_or_else(|| arc["title"].as_str().unwrap_or(""));
+    if videos.is_empty() {
+        return Err(BiliLiveError::Parse(
+            "原稿件详情缺少有效视频分P列表".to_string(),
+        ));
+    }
+    if videos.iter().any(|v| {
+        !v.is_object()
+            || v["filename"]
+                .as_str()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+    }) {
+        return Err(BiliLiveError::Parse(
+            "原稿件详情中的视频分P缺少有效 filename".to_string(),
+        ));
+    }
+    // 分区、版权与标题若原稿件详情缺失则直接报错，避免静默回退到默认值改掉稿件元数据
+    let tid = resolve_archive_tid(arc, patch.tid)?;
+    let copyright = resolve_archive_copyright(arc, patch.copyright)?;
+    let title = resolve_archive_title(arc, patch.title.as_deref())?;
     let cover = patch
         .cover
         .as_deref()
@@ -1213,6 +1471,14 @@ fn build_edit_payload(
         .source
         .as_deref()
         .unwrap_or_else(|| arc["source"].as_str().unwrap_or(""));
+    if copyright == 2
+        && source.trim().is_empty()
+        && (patch.copyright.is_some() || patch.source.is_some())
+    {
+        return Err(BiliLiveError::Input(
+            "转载稿件 (--copyright 2) 必须通过 --source 指定转载来源网址".to_string(),
+        ));
+    }
     let tag = patch
         .tag
         .as_deref()
@@ -1314,7 +1580,7 @@ fn submit_archive_edit(cookies: &Cookies, payload: &Value, context: &str) -> Res
 /// 向已有稿件追加新视频分P并提交编辑 (`POST /x/vu/web/edit`，对标 `biliup append`)
 pub fn append_archive_parts(
     cookies: &Cookies,
-    video_input: &str,
+    view: &Value,
     new_parts: &[UploadedVideoPart],
 ) -> Result<(Value, usize)> {
     if new_parts.is_empty() {
@@ -1322,12 +1588,15 @@ pub fn append_archive_parts(
             "待追加的视频分P列表不能为空".to_string(),
         ));
     }
+    if new_parts.iter().any(|p| p.filename.trim().is_empty()) {
+        return Err(BiliLiveError::Input(
+            "待追加的视频分P缺少有效 filename".to_string(),
+        ));
+    }
 
-    let view = get_studio_archive_view(cookies, video_input)?;
+    let meta = validate_editable_archive_view(view, None, None, None)?;
     let arc = &view["archive"];
-    let aid = archive_aid(arc)?;
-
-    let mut merged_videos = existing_video_entries(&view);
+    let mut merged_videos = existing_video_entries(view);
     for p in new_parts {
         merged_videos.push(json!({
             "filename": p.filename,
@@ -1341,7 +1610,7 @@ pub fn append_archive_parts(
     let payload = build_edit_payload(
         cookies,
         arc,
-        aid,
+        meta.aid,
         merged_videos,
         &ArchiveEditPatch::default(),
     )?;
@@ -1388,23 +1657,20 @@ pub struct ReplaceOutcome {
 /// `new_title` 为 `Some` 时同时修改稿件标题。提交后稿件将重新进入审核。
 pub fn replace_archive_part(
     cookies: &Cookies,
-    video_input: &str,
+    view: &Value,
     part: usize,
     new_part: &UploadedVideoPart,
     new_title: Option<&str>,
 ) -> Result<ReplaceOutcome> {
-    let view = get_studio_archive_view(cookies, video_input)?;
-    ensure_replace_allowed(&view)?;
-    let arc = &view["archive"];
-    let aid = archive_aid(arc)?;
-
-    let mut videos = existing_video_entries(&view);
-    let total_parts = videos.len();
-    if part == 0 || part > total_parts {
-        return Err(BiliLiveError::Input(format!(
-            "分P序号 {part} 超出范围（稿件共 {total_parts} P）"
-        )));
+    if new_part.filename.trim().is_empty() {
+        return Err(BiliLiveError::Input(
+            "替换视频分P缺少有效 filename".to_string(),
+        ));
     }
+    let meta = validate_replaceable_archive_view(view, part, new_title)?;
+    let arc = &view["archive"];
+
+    let mut videos = existing_video_entries(view);
     let slot = &mut videos[part - 1];
     let old_filename = slot["filename"].as_str().unwrap_or("").to_string();
     let part_title = slot["title"].as_str().unwrap_or("").to_string();
@@ -1416,20 +1682,17 @@ pub fn replace_archive_part(
         "cid": new_part.cid,
     });
 
-    let title = match new_title {
-        Some(t) => validate_archive_title(t)?,
-        None => arc["title"].as_str().unwrap_or("").to_string(),
-    };
     let patch = ArchiveEditPatch {
-        title: Some(title.clone()),
+        title: new_title.map(validate_archive_title).transpose()?,
         ..ArchiveEditPatch::default()
     };
-    let payload = build_edit_payload(cookies, arc, aid, videos, &patch)?;
+    let payload = build_edit_payload(cookies, arc, meta.aid, videos, &patch)?;
+    let title = payload["title"].as_str().unwrap_or("").to_string();
     let data = submit_archive_edit(cookies, &payload, "替换稿件视频失败")?;
     Ok(ReplaceOutcome {
         data,
         part,
-        total_parts,
+        total_parts: meta.video_count,
         old_filename,
         part_title,
         title,
@@ -1442,14 +1705,16 @@ pub fn edit_archive_metadata(
     view: &Value,
     patch: &ArchiveEditPatch,
 ) -> Result<EditOutcome> {
+    let meta = validate_editable_archive_view(
+        view,
+        patch.title.as_deref(),
+        patch.tid,
+        patch.copyright,
+    )?;
     let arc = &view["archive"];
-    let aid = archive_aid(arc)?;
     let videos = existing_video_entries(view);
-    if videos.is_empty() {
-        return Err(BiliLiveError::Parse("原稿件详情缺少有效视频分P列表".to_string()));
-    }
 
-    let payload = build_edit_payload(cookies, arc, aid, videos, patch)?;
+    let payload = build_edit_payload(cookies, arc, meta.aid, videos, patch)?;
     let data = submit_archive_edit(cookies, &payload, "编辑稿件元数据失败")?;
     let bvid = data["bvid"]
         .as_str()
@@ -1459,7 +1724,7 @@ pub fn edit_archive_metadata(
 
     Ok(EditOutcome {
         data,
-        aid,
+        aid: meta.aid,
         bvid,
         title: payload["title"].as_str().unwrap_or("").to_string(),
         tid: payload["tid"].as_u64().unwrap_or(0),
@@ -1661,14 +1926,24 @@ mod tests {
             )
             .is_err()
         );
+        // Empty videos must fail even if caller passes empty Vec
+        assert!(
+            build_edit_payload(&cookies, &arc, 42, Vec::new(), &ArchiveEditPatch::default())
+                .is_err()
+        );
     }
 
     #[test]
     fn normalize_tags_enforces_per_tag_length() {
-        let ok20 = "字".repeat(MAX_TAG_CHARS);
-        let bad21 = "字".repeat(MAX_TAG_CHARS + 1);
-        assert!(normalize_tags(&format!("广播剧,{ok20}")).is_ok());
-        assert!(normalize_tags(&format!("广播剧,{bad21}")).is_err());
+        let ok_max = "字".repeat(MAX_TAG_CHARS);
+        let too_long = "字".repeat(MAX_TAG_CHARS + 1);
+        assert!(normalize_tags(&format!("广播剧,{ok_max}")).is_ok());
+        assert!(normalize_tags(&format!("广播剧,{too_long}")).is_err());
+        // >20-char official Bilibili topic names must pass normalize_tags
+        assert_eq!(
+            normalize_tags("sheherherherspathway二创,二创").unwrap(),
+            "sheherherherspathway二创,二创"
+        );
     }
 
     #[test]
@@ -1695,6 +1970,183 @@ mod tests {
             ensure_topic_tag("影视神仙剪刀手,2,3,4,5,6,7,8,9,10", "影视神仙剪刀手").unwrap(),
             "影视神仙剪刀手,2,3,4,5,6,7,8,9,10"
         );
+
+        // >20-char official topics (including Chinese comma inside topic_name) round-trip & dedup cleanly
+        let mc_topic = "《Minecraft》13周年，讲讲你与方块的故事";
+        let merged = ensure_topic_tag("MC,实况", mc_topic).unwrap();
+        assert_eq!(merged, "《Minecraft》13周年，讲讲你与方块的故事,MC,实况");
+        assert_eq!(
+            ensure_topic_tag(&merged, mc_topic).unwrap(),
+            "《Minecraft》13周年，讲讲你与方块的故事,MC,实况"
+        );
+        assert_eq!(
+            ensure_topic_tag(&merged, "sheherherherspathway二创").unwrap(),
+            "sheherherherspathway二创,《Minecraft》13周年，讲讲你与方块的故事,MC,实况"
+        );
+
+        // Per-tag length limit applies consistently to both topic_name and existing_tags
+        let too_long = "字".repeat(MAX_TAG_CHARS + 1);
+        assert!(ensure_topic_tag("MC", &too_long).is_err());
+        assert!(ensure_topic_tag(&too_long, "MC").is_err());
+
+        // normalize_tags_preserving keeps known Chinese-comma official topics intact while still splitting ordinary Chinese commas
+        assert_eq!(
+            normalize_tags_preserving(
+                " 《Minecraft》13周年，讲讲你与方块的故事 ， MC , 实况 ",
+                &[mc_topic]
+            )
+            .unwrap(),
+            "《Minecraft》13周年，讲讲你与方块的故事,MC,实况"
+        );
+        let ten_with_mc =
+            "《Minecraft》13周年，讲讲你与方块的故事,2,3,4,5,6,7,8,9,10";
+        validate_raw_tags_precheck(ten_with_mc).unwrap();
+        let preserved_ten = normalize_tags_preserving(ten_with_mc, &[mc_topic]).unwrap();
+        assert_eq!(preserved_ten, ten_with_mc);
+        assert_eq!(
+            ensure_topic_tag(&preserved_ten, mc_topic).unwrap(),
+            ten_with_mc
+        );
+        // Partial prefix must NOT falsely match protected topic
+        assert_eq!(
+            normalize_tags_preserving(
+                "《Minecraft》13周年，讲讲你与方块的故事二创,MC",
+                &[mc_topic]
+            )
+            .unwrap(),
+            "《Minecraft》13周年,讲讲你与方块的故事二创,MC"
+        );
+        assert!(validate_raw_tags_precheck(" , ， ").is_err());
+        assert!(validate_raw_tags_precheck("1,2,3,4,5,6,7,8,9,10,11").is_err());
+        assert!(validate_raw_tags_precheck(&too_long).is_err());
+    }
+
+    #[test]
+    fn archive_edit_helpers_reject_incomplete_view_before_network() {
+        let cookies = Cookies {
+            sessdata: "s".to_string(),
+            bili_jct: "csrf123".to_string(),
+            dede_user_id: "1".to_string(),
+            ..Cookies::default()
+        };
+        let dummy_part = UploadedVideoPart {
+            filename: "new_f".to_string(),
+            title: "新分P".to_string(),
+            desc: String::new(),
+            cid: 999,
+        };
+        let valid_view = json!({
+            "archive": {
+                "aid": 42,
+                "bvid": "BV1xx411c7mD",
+                "title": "原标题",
+                "tid": 231,
+                "copyright": 1,
+                "tag": "广播剧"
+            },
+            "videos": [
+                { "filename": "orig_f1", "title": "P1", "desc": "", "cid": 100 }
+            ]
+        });
+
+        let meta = validate_editable_archive_view(&valid_view, None, None, None).unwrap();
+        assert_eq!(
+            meta,
+            EditableArchiveMeta {
+                aid: 42,
+                tid: 231,
+                copyright: 1,
+                video_count: 1,
+            }
+        );
+
+        // Empty videos rejected across validate_editable_archive_view, append, replace, and edit
+        let mut empty_videos = valid_view.clone();
+        empty_videos["videos"] = json!([]);
+        assert!(validate_editable_archive_view(&empty_videos, None, None, None).is_err());
+        assert!(validate_replaceable_archive_view(&empty_videos, 1, None).is_err());
+        assert!(
+            append_archive_parts(&cookies, &empty_videos, std::slice::from_ref(&dummy_part))
+                .is_err()
+        );
+        assert!(replace_archive_part(&cookies, &empty_videos, 1, &dummy_part, None).is_err());
+        assert!(
+            edit_archive_metadata(&cookies, &empty_videos, &ArchiveEditPatch::default()).is_err()
+        );
+
+        // Video entry missing filename rejected for append/edit and non-replaced slots in replace,
+        // while replacing the broken slot itself (or cid == 0 with non-empty filename) is allowed.
+        let mut broken_p1 = valid_view.clone();
+        broken_p1["videos"] = json!([
+            { "filename": "", "title": "P1", "desc": "", "cid": 0 },
+            { "filename": "orig_f2", "title": "P2", "desc": "", "cid": 0 }
+        ]);
+        assert!(validate_editable_archive_view(&broken_p1, None, None, None).is_err());
+        assert!(validate_replaceable_archive_view(&broken_p1, 2, None).is_err());
+        assert_eq!(
+            validate_replaceable_archive_view(&broken_p1, 1, None)
+                .unwrap()
+                .video_count,
+            2
+        );
+        assert!(validate_replaceable_archive_view(&broken_p1, 0, None).is_err());
+        assert!(validate_replaceable_archive_view(&broken_p1, 3, None).is_err());
+        assert!(
+            append_archive_parts(&cookies, &broken_p1, std::slice::from_ref(&dummy_part)).is_err()
+        );
+        assert!(replace_archive_part(&cookies, &broken_p1, 2, &dummy_part, None).is_err());
+        assert!(edit_archive_metadata(&cookies, &broken_p1, &ArchiveEditPatch::default()).is_err());
+
+        let mut cid_zero_ok = valid_view.clone();
+        cid_zero_ok["videos"] = json!([
+            { "filename": "orig_f1", "title": "P1", "desc": "", "cid": 0 }
+        ]);
+        assert!(validate_editable_archive_view(&cid_zero_ok, None, None, None).is_ok());
+
+        // Missing aid / title / tid / copyright rejected unless overridden where supported
+        let mut no_aid = valid_view.clone();
+        no_aid["archive"].as_object_mut().unwrap().remove("aid");
+        assert!(validate_editable_archive_view(&no_aid, None, None, None).is_err());
+
+        let mut no_title = valid_view.clone();
+        no_title["archive"].as_object_mut().unwrap().remove("title");
+        assert!(validate_editable_archive_view(&no_title, None, None, None).is_err());
+        assert!(validate_replaceable_archive_view(&no_title, 1, None).is_err());
+        assert!(validate_editable_archive_view(&no_title, Some("补齐标题"), None, None).is_ok());
+        assert!(validate_replaceable_archive_view(&no_title, 1, Some("补齐标题")).is_ok());
+
+        let mut no_tid = valid_view.clone();
+        no_tid["archive"].as_object_mut().unwrap().remove("tid");
+        assert!(validate_editable_archive_view(&no_tid, None, None, None).is_err());
+        assert_eq!(
+            validate_editable_archive_view(&no_tid, None, Some(171), None)
+                .unwrap()
+                .tid,
+            171
+        );
+        assert!(validate_editable_archive_view(&no_tid, None, Some(0), None).is_err());
+        assert!(append_archive_parts(&cookies, &no_tid, std::slice::from_ref(&dummy_part)).is_err());
+        assert!(replace_archive_part(&cookies, &no_tid, 1, &dummy_part, None).is_err());
+
+        let mut no_copyright = valid_view;
+        no_copyright["archive"]
+            .as_object_mut()
+            .unwrap()
+            .remove("copyright");
+        assert!(validate_editable_archive_view(&no_copyright, None, None, None).is_err());
+        assert_eq!(
+            validate_editable_archive_view(&no_copyright, None, None, Some(2))
+                .unwrap()
+                .copyright,
+            2
+        );
+        assert!(validate_editable_archive_view(&no_copyright, None, None, Some(0)).is_err());
+        assert!(validate_editable_archive_view(&no_copyright, None, None, Some(3)).is_err());
+        assert!(
+            append_archive_parts(&cookies, &no_copyright, std::slice::from_ref(&dummy_part))
+                .is_err()
+        );
+        assert!(replace_archive_part(&cookies, &no_copyright, 1, &dummy_part, None).is_err());
     }
 
     #[test]

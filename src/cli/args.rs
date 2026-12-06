@@ -1097,7 +1097,7 @@ pub struct VideoUploadArgs {
     #[arg(long, required = true, value_parser = clap::value_parser!(u32).range(1..))]
     pub tid: u32,
 
-    /// 视频标签（必填，多个用英文或中文逗号分隔，1~10 个，单个不超过 20 字）
+    /// 视频标签（必填，多个用英文或中文逗号分隔，1~10 个，单个不超过 80 字）
     #[arg(long, required = true)]
     pub tag: String,
 
@@ -1168,7 +1168,7 @@ pub struct VideoEditArgs {
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
     pub tid: Option<u32>,
 
-    /// 修改视频标签（多个用英文或中文逗号分隔，最多 10 个）
+    /// 修改视频标签（多个用英文或中文逗号分隔，1~10 个，单个不超过 80 字）
     #[arg(long)]
     pub tag: Option<String>,
 

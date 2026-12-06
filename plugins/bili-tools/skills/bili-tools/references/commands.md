@@ -40,7 +40,7 @@
 
 - `--line`: `bda2`, `qn`, `ws`, `tx`, `bldsa` (UPOS CDN line).
 - `--tid <TID>` (required): Bilibili partition ID (e.g., `171` 电子竞技, `17` 单机游戏, `122` 野生技术协会).
-- `--tag <TAGS>` (required): 1–10 comma-separated tags, each ≤ 20 chars.
+- `--tag <TAGS>` (required): 1–10 comma-separated tags (local pre-check: each ≤ 80 chars).
 - Pre-upload limits (fail fast with `Input`, before any network request): title ≤ 80 chars, `--desc` ≤ 2000, `--dynamic` ≤ 233, `--dtime` between +2h and +15d.
 - `upload` / `append` publish publicly: in `--json` / non-TTY mode they require `-y` (same policy as `replace` / `edit`).
 - `--copyright <1|2>`: `1` original (default), `2` repost (requires `--source`).
