@@ -2725,6 +2725,8 @@ pub fn handle_video(cmd: VideoCommands) -> Result<()> {
                 .map(crate::api::upload::validate_archive_title)
                 .transpose()?;
 
+            crate::cli::output::ensure_confirmable()?;
+
             let cookies = crate::auth::ensure_csrf()?;
             // 上传前先校验稿件可编辑、允许替换且分P存在，避免上传完才失败
             let existing = crate::api::upload::get_studio_archive_view(&cookies, &video)?;
@@ -2901,6 +2903,8 @@ pub fn handle_video(cmd: VideoCommands) -> Result<()> {
             if no_reprint.is_some() {
                 changed_labels.push("禁转声明");
             }
+
+            crate::cli::output::ensure_confirmable()?;
 
             let cookies = crate::auth::ensure_csrf()?;
             let existing = crate::api::upload::get_studio_archive_view(&cookies, &video)?;

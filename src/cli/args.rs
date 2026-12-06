@@ -1040,7 +1040,7 @@ pub struct VideoUploadArgs {
     #[arg(short = 't', long)]
     pub title: Option<String>,
 
-    /// 投稿分区 ID（必填，如 231=影视杂谈, 17=单机游戏, 122=野生技术协会, 21=日常, 171=电子竞技）
+    /// 投稿分区 ID（必填，如 171=电子竞技, 17=单机游戏, 122=野生技术协会, 21=日常）
     #[arg(long, required = true, value_parser = clap::value_parser!(u32).range(1..))]
     pub tid: u32,
 
@@ -2478,8 +2478,12 @@ mod tests {
             ])
             .is_err()
         );
-        assert!(Cli::try_parse_from(["bit", "video", "edit", "BV1xx", "--topic-id=-1"]).is_err());
-        assert!(Cli::try_parse_from(["bit", "video", "edit", "BV1xx", "--mission-id=-1"]).is_err());
+        assert!(
+            Cli::try_parse_from(["bit", "video", "edit", "BV1xx", "--topic-id=-1"]).is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["bit", "video", "edit", "BV1xx", "--mission-id=-1"]).is_err()
+        );
         assert!(
             Cli::try_parse_from([
                 "bit",

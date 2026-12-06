@@ -2265,6 +2265,17 @@ fn t5_biliup_upload_append_studio_live_record_danmaku_and_sub_replies() {
     .assert_json_err(Some("Input"));
     env.run_bt(&["--json", "video", "append", "BV1uJ411r7hL", p1s])
         .assert_json_err(Some("Input"));
+    // replace also fails before ensure_csrf / archive view when -y is missing
+    env.run_bt(&[
+        "--json",
+        "video",
+        "replace",
+        "BV1uJ411r7hL",
+        p1s,
+        "-t",
+        "新标题",
+    ])
+    .assert_json_err(Some("Input"));
     assert!(server.requests().is_empty());
 
     // 2. Multi-P concurrent UPOS chunk upload + cover upload + archive submission
@@ -2367,9 +2378,7 @@ fn t5_biliup_upload_append_studio_live_record_danmaku_and_sub_replies() {
         .assert_json_err(Some("Input"));
     env.run_bt(&["--json", "video", "edit", "BV1uJ411r7hL", "--cover", ""])
         .assert_json_err(Some("Input"));
-    assert!(server.requests().is_empty());
-
-    // Requires -y in --json mode
+    // Requires -y in --json mode, failing before archive view / topic search
     env.run_bt(&[
         "--json",
         "video",
@@ -2379,6 +2388,16 @@ fn t5_biliup_upload_append_studio_live_record_danmaku_and_sub_replies() {
         "修改后的标题",
     ])
     .assert_json_err(Some("Input"));
+    env.run_bt(&[
+        "--json",
+        "video",
+        "edit",
+        "BV1uJ411r7hL",
+        "--topic",
+        "影视未来星企划",
+    ])
+    .assert_json_err(Some("Input"));
+    assert!(server.requests().is_empty());
 
     server.reset_requests();
     let cover43_png = env.work_dir().join("edit_cover43.png");
