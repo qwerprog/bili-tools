@@ -126,7 +126,7 @@ bit video like BV1SLyfzGEiL                 # 点赞
 bit video coin BV1SLyfzGEiL -n 2            # 投币 (1-2)
 bit video triple BV1SLyfzGEiL               # 一键三连
 bit video download BV1SLyfzGEiL -p 1 -Q 80 -e hevc --danmaku --subtitle --cover
-bit video upload a.mp4 -t "Demo" --tid 171  # UPOS 投稿（支持多 P / --tag / --line / --cover43 / --topic）
+bit video upload a.mp4 -t "Demo" --tid 171 --tag "工具,CLI" # UPOS 投稿（--tid/--tag 必填；支持多 P / --line / --cover43 / --topic；--json 下需 -y）
 bit video append <BVID> b.mp4               # 向已有稿件追加分 P
 bit video replace <BVID> new.mp4 -t "New"   # 替换稿件视频文件（保留 BV 号，可同时改标题，需重新审核）
 bit video edit <BVID> --cover43 c4x3.png    # 增量编辑稿件元数据（不重传视频，支持 -t/--cover43，保留未指定字段与分 P）

@@ -2484,10 +2484,8 @@ pub fn handle_video(cmd: VideoCommands) -> Result<()> {
                 ));
             }
 
-            let mut effective_tag = match tag {
-                Some(ref raw) => crate::api::upload::normalize_tags(raw)?,
-                None => "视频,日常".to_string(),
-            };
+            let mut effective_tag = crate::api::upload::normalize_tags(&tag)?;
+            crate::api::upload::validate_archive_text(&desc, &dynamic)?;
 
             let parsed_dtime = dtime.as_deref().map(parse_schedule_dtime).transpose()?;
             if let Some(ref q) = topic
@@ -2495,6 +2493,8 @@ pub fn handle_video(cmd: VideoCommands) -> Result<()> {
             {
                 return Err(BiliLiveError::Input("活动/话题名称不能为空".to_string()));
             }
+            // 公开发布属于有副作用的写操作：非交互模式下缺少 -y 时在任何网络请求前快速失败
+            crate::cli::output::ensure_confirmable()?;
 
             let cookies = crate::auth::ensure_csrf()?;
 
@@ -2523,6 +2523,28 @@ pub fn handle_video(cmd: VideoCommands) -> Result<()> {
             if let Some(ref rt) = resolved_topic {
                 effective_tag =
                     crate::api::upload::ensure_topic_tag(&effective_tag, &rt.topic_name)?;
+            }
+
+            let mut prompt = format!(
+                "将投稿《{effective_title}》（{} 个分P）到分区 {tid}，标签：{effective_tag}",
+                files.len()
+            );
+            if let Some(ref rt) = resolved_topic {
+                prompt.push_str(&format!("，活动/话题：{}", rt.topic_name));
+            }
+            if let Some(ts) = parsed_dtime {
+                let when = chrono::DateTime::from_timestamp(ts, 0)
+                    .and_then(|t| {
+                        chrono::FixedOffset::east_opt(8 * 3600).map(|tz| t.with_timezone(&tz))
+                    })
+                    .map(|t| t.format("%Y-%m-%d %H:%M").to_string())
+                    .unwrap_or_else(|| ts.to_string());
+                prompt.push_str(&format!("，定时发布：{when}"));
+            }
+            prompt.push_str("。确认上传并提交？");
+            if !crate::cli::output::confirm_action(&prompt)? {
+                user_warning!("已取消投稿");
+                return Ok(());
             }
 
             let cover_url = match cover {
@@ -2659,6 +2681,8 @@ pub fn handle_video(cmd: VideoCommands) -> Result<()> {
                 }
             }
 
+            crate::cli::output::ensure_confirmable()?;
+
             let cookies = crate::auth::ensure_csrf()?;
             // 先校验目标稿件在创作中心可访问，避免上传数 GB 后才发现无权限编辑
             let existing = crate::api::upload::get_studio_archive_view(&cookies, &video)?;
@@ -2666,6 +2690,15 @@ pub fn handle_video(cmd: VideoCommands) -> Result<()> {
                 .as_str()
                 .unwrap_or(&video)
                 .to_string();
+            let existing_bvid = existing["archive"]["bvid"].as_str().unwrap_or(&video);
+            let prompt = format!(
+                "将向稿件《{existing_title}》({existing_bvid}) 追加 {} 个分P，提交后稿件需重新审核，确认继续？",
+                files.len()
+            );
+            if !crate::cli::output::confirm_action(&prompt)? {
+                user_warning!("已取消追加");
+                return Ok(());
+            }
 
             let line_query = crate::api::upload::resolve_line_query(line);
             let mut new_parts = Vec::with_capacity(files.len());
@@ -2746,6 +2779,8 @@ pub fn handle_video(cmd: VideoCommands) -> Result<()> {
                 .as_deref()
                 .map(crate::api::upload::validate_archive_title)
                 .transpose()?;
+
+            crate::cli::output::ensure_confirmable()?;
 
             let cookies = crate::auth::ensure_csrf()?;
             // 上传前先校验稿件可编辑、允许替换且分P存在，避免上传完才失败
@@ -2872,6 +2907,10 @@ pub fn handle_video(cmd: VideoCommands) -> Result<()> {
                 .as_deref()
                 .map(crate::api::upload::normalize_tags)
                 .transpose()?;
+            crate::api::upload::validate_archive_text(
+                desc.as_deref().unwrap_or(""),
+                dynamic.as_deref().unwrap_or(""),
+            )?;
             if let Some(ref q) = topic
                 && q.trim().is_empty()
             {
@@ -2919,6 +2958,8 @@ pub fn handle_video(cmd: VideoCommands) -> Result<()> {
             if no_reprint.is_some() {
                 changed_labels.push("禁转声明");
             }
+
+            crate::cli::output::ensure_confirmable()?;
 
             let cookies = crate::auth::ensure_csrf()?;
             let existing = crate::api::upload::get_studio_archive_view(&cookies, &video)?;
@@ -3324,6 +3365,11 @@ fn parse_schedule_dtime(raw: &str) -> Result<i64> {
     if target_ts < now_ts + 7200 {
         return Err(BiliLiveError::Input(
             "B 站定时发布时间 (--dtime) 需至少晚于当前时间 2 小时以上".to_string(),
+        ));
+    }
+    if target_ts > now_ts + 15 * 86_400 {
+        return Err(BiliLiveError::Input(
+            "B 站定时发布时间 (--dtime) 不能晚于当前时间 15 天".to_string(),
         ));
     }
     Ok(target_ts)

@@ -2225,22 +2225,55 @@ fn t5_biliup_upload_append_studio_live_record_danmaku_and_sub_replies() {
 
     // 1. Fail-fast pre-upload validations (0 network requests!)
     server.reset_requests();
+    let p1s = p1.to_str().unwrap();
+    let long_desc = "简".repeat(2001);
+    let long_tag = "标".repeat(21);
+    let required = ["--tid", "231", "--tag", "广播剧"];
+    let bad_cases: Vec<Vec<&str>> = vec![
+        vec!["--copyright", "2"],
+        vec!["--dtime", "+30m"],
+        vec!["--dtime", "+16d"],
+        vec!["--desc", &long_desc],
+    ];
+    for extra in &bad_cases {
+        let mut argv = vec!["--json", "-y", "video", "upload", p1s];
+        argv.extend_from_slice(&required);
+        argv.extend_from_slice(extra);
+        env.run_bt(&argv).assert_json_err(Some("Input"));
+    }
+    // Per-tag length limit
     env.run_bt(&[
-        "--json",
-        "video",
-        "upload",
-        p1.to_str().unwrap(),
-        "--copyright",
-        "2",
+        "--json", "-y", "video", "upload", p1s, "--tid", "231", "--tag", &long_tag,
     ])
     .assert_json_err(Some("Input"));
+    // --tid / --tag are required (no silent 171 / "视频,日常" defaults)
+    env.run_bt(&["--json", "-y", "video", "upload", p1s, "--tag", "广播剧"])
+        .assert_json_err(Some("Input"));
+    env.run_bt(&["--json", "-y", "video", "upload", p1s, "--tid", "231"])
+        .assert_json_err(Some("Input"));
+    // Public upload / append require -y in --json mode
     env.run_bt(&[
         "--json",
         "video",
         "upload",
-        p1.to_str().unwrap(),
-        "--dtime",
-        "+30m",
+        p1s,
+        "--tid",
+        "231",
+        "--tag",
+        "广播剧",
+    ])
+    .assert_json_err(Some("Input"));
+    env.run_bt(&["--json", "video", "append", "BV1uJ411r7hL", p1s])
+        .assert_json_err(Some("Input"));
+    // replace also fails before ensure_csrf / archive view when -y is missing
+    env.run_bt(&[
+        "--json",
+        "video",
+        "replace",
+        "BV1uJ411r7hL",
+        p1s,
+        "-t",
+        "新标题",
     ])
     .assert_json_err(Some("Input"));
     assert!(server.requests().is_empty());
@@ -2249,6 +2282,7 @@ fn t5_biliup_upload_append_studio_live_record_danmaku_and_sub_replies() {
     let up_json = env
         .run_bt(&[
             "--json",
+            "-y",
             "video",
             "up",
             p1.to_str().unwrap(),
@@ -2323,6 +2357,7 @@ fn t5_biliup_upload_append_studio_live_record_danmaku_and_sub_replies() {
     let app_json = env
         .run_bt(&[
             "--json",
+            "-y",
             "video",
             "append",
             "BV1uJ411r7hL",
@@ -2343,9 +2378,7 @@ fn t5_biliup_upload_append_studio_live_record_danmaku_and_sub_replies() {
         .assert_json_err(Some("Input"));
     env.run_bt(&["--json", "video", "edit", "BV1uJ411r7hL", "--cover", ""])
         .assert_json_err(Some("Input"));
-    assert!(server.requests().is_empty());
-
-    // Requires -y in --json mode
+    // Requires -y in --json mode, failing before archive view / topic search
     env.run_bt(&[
         "--json",
         "video",
@@ -2355,6 +2388,16 @@ fn t5_biliup_upload_append_studio_live_record_danmaku_and_sub_replies() {
         "修改后的标题",
     ])
     .assert_json_err(Some("Input"));
+    env.run_bt(&[
+        "--json",
+        "video",
+        "edit",
+        "BV1uJ411r7hL",
+        "--topic",
+        "影视未来星企划",
+    ])
+    .assert_json_err(Some("Input"));
+    assert!(server.requests().is_empty());
 
     server.reset_requests();
     let cover43_png = env.work_dir().join("edit_cover43.png");

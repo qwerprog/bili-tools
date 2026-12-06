@@ -1093,13 +1093,13 @@ pub struct VideoUploadArgs {
     #[arg(short = 't', long)]
     pub title: Option<String>,
 
-    /// 投稿分区 ID（如 171=电子竞技, 17=单机游戏, 122=野生技术协会, 21=日常）
-    #[arg(long, default_value_t = 171, value_parser = clap::value_parser!(u32).range(1..))]
+    /// 投稿分区 ID（必填，如 171=电子竞技, 17=单机游戏, 122=野生技术协会, 21=日常）
+    #[arg(long, required = true, value_parser = clap::value_parser!(u32).range(1..))]
     pub tid: u32,
 
-    /// 视频标签（多个用英文或中文逗号分隔，最多 10 个；留空默认按标题生成）
-    #[arg(long)]
-    pub tag: Option<String>,
+    /// 视频标签（必填，多个用英文或中文逗号分隔，1~10 个，单个不超过 20 字）
+    #[arg(long, required = true)]
+    pub tag: String,
 
     /// 按名称搜索并绑定官方活动/话题标签（自动解析 topic_id 与 mission_id，并将活动名补入标签首位）
     #[arg(long, value_name = "NAME")]
@@ -2396,6 +2396,13 @@ mod tests {
                     && args.line == UploadLine::Cos
                     && args.limit == 4
         ));
+        // --tid and --tag are required: no silent default partition (formerly 171) or tags
+        assert!(Cli::try_parse_from(["bit", "video", "up", "p1.mp4", "--tag", "a"]).is_err());
+        assert!(Cli::try_parse_from(["bit", "video", "up", "p1.mp4", "--tid", "231"]).is_err());
+        assert!(
+            Cli::try_parse_from(["bit", "video", "up", "p1.mp4", "--tid", "231", "--tag", "a"])
+                .is_ok()
+        );
         assert!(
             Cli::try_parse_from(["bit", "video", "append", "BV1xx", "p3.mp4", "-l", "bda2"])
                 .is_ok()
@@ -2467,16 +2474,62 @@ mod tests {
             Cli::try_parse_from(["bit", "video", "edit", "BV1xx", "--copyright", "3"]).is_err()
         );
         assert!(
-            Cli::try_parse_from(["bit", "video", "up", "p1.mp4", "--topic-id", "0"]).is_err()
+            Cli::try_parse_from([
+                "bit",
+                "video",
+                "up",
+                "p1.mp4",
+                "--tid",
+                "231",
+                "--tag",
+                "a",
+                "--topic-id",
+                "0"
+            ])
+            .is_err()
         );
         assert!(
-            Cli::try_parse_from(["bit", "video", "up", "p1.mp4", "--topic-id=-1"]).is_err()
+            Cli::try_parse_from([
+                "bit",
+                "video",
+                "up",
+                "p1.mp4",
+                "--tid",
+                "231",
+                "--tag",
+                "a",
+                "--topic-id=-1"
+            ])
+            .is_err()
         );
         assert!(
-            Cli::try_parse_from(["bit", "video", "up", "p1.mp4", "--mission-id", "0"]).is_err()
+            Cli::try_parse_from([
+                "bit",
+                "video",
+                "up",
+                "p1.mp4",
+                "--tid",
+                "231",
+                "--tag",
+                "a",
+                "--mission-id",
+                "0"
+            ])
+            .is_err()
         );
         assert!(
-            Cli::try_parse_from(["bit", "video", "up", "p1.mp4", "--mission-id=-1"]).is_err()
+            Cli::try_parse_from([
+                "bit",
+                "video",
+                "up",
+                "p1.mp4",
+                "--tid",
+                "231",
+                "--tag",
+                "a",
+                "--mission-id=-1"
+            ])
+            .is_err()
         );
         assert!(
             Cli::try_parse_from(["bit", "video", "edit", "BV1xx", "--topic-id=-1"]).is_err()
