@@ -9,5 +9,6 @@
 cookies.json
 stream_info.txt
 .claude
+/.idea/
 
 .DS_Store
