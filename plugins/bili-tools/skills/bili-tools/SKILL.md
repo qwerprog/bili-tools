@@ -52,6 +52,8 @@ bit --json video comments BV1SLyfzGEiL --sort hot --page 1
 bit --json video comments BV1SLyfzGEiL --root <RPID> --page 1
 # Interactive TUI comment browser (TTY only, no --json):
 bit video comments BV1SLyfzGEiL -i
+# Post a comment (optionally attach up to 9 local jpg/png/gif/webp images with -i/--image):
+bit --json video comment post BV1SLyfzGEiL "Nice" --image shot1.png --image shot2.jpg
 ```
 
 ### 4. Download Video, Audio, Danmaku, or Sidecars

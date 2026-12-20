@@ -121,7 +121,7 @@ bit video tags BV1SLyfzGEiL                 # 查看视频标签
 bit video related BV1SLyfzGEiL              # 查看相关推荐视频
 bit video danmaku BV1SLyfzGEiL --format ass -o dm.ass
 bit video comments BV1SLyfzGEiL --sort hot  # 查看评论列表（默认多行树状完整展示；支持 -i 交互浏览 / --root <RPID> 楼中楼 / --compact 紧凑表 / --json --raw 原始数据）
-bit video comment post BV1SLyfzGEiL "Nice"  # 发表/点赞/删除评论 (post/like/delete)
+bit video comment post BV1SLyfzGEiL "Nice"  # 发表/点赞/删除评论 (post/like/delete；post 支持 -i/--image 附图，最多 9 张)
 bit video like BV1SLyfzGEiL                 # 点赞
 bit video coin BV1SLyfzGEiL -n 2            # 投币 (1-2)
 bit video triple BV1SLyfzGEiL               # 一键三连
@@ -208,7 +208,7 @@ Options:
 
 > 补充说明：`bit video comment` 包含三级子命令 `post` / `like` / `delete`；画质参数统一使用 `-Q, --quality`（避免与全局 `-q, --quiet` 冲突）；`history list` 分类过滤使用 `-c, --category`（`all` / `archive` / `live` / `article`）。
 >
-> 常用默认参数与扩展选项：`video download` 默认 `-Q 120`、`-e avc`，`-o` 支持 `{title}`、`{bvid}`、`{aid}`、`{p}`、`{page}`、`{p_title}`、`{part}`、`{quality}`、`{codec}` 模板变量；`video danmaku` 默认 `--format xml`；`video subtitle` 默认 `--format srt` 并支持 `--lang <CODE>`；`video comments` 默认 `--sort hot` 且精简 `--json` 冗余装扮字段（可加 `--raw` 获取完整原始返回，`-i` 进入交互式评论 TUI，`--compact` 切换单行表）；`video comment post` 支持 `--root` / `--parent` 回复指定评论，`video comment like` 支持 `--cancel`；`user videos` 支持 `--keyword` 筛选，`user dynamics` 与 `feed` 均支持 `--offset <CURSOR>` 游标翻页。
+> 常用默认参数与扩展选项：`video download` 默认 `-Q 120`、`-e avc`，`-o` 支持 `{title}`、`{bvid}`、`{aid}`、`{p}`、`{page}`、`{p_title}`、`{part}`、`{quality}`、`{codec}` 模板变量；`video danmaku` 默认 `--format xml`；`video subtitle` 默认 `--format srt` 并支持 `--lang <CODE>`；`video comments` 默认 `--sort hot` 且精简 `--json` 冗余装扮字段（可加 `--raw` 获取完整原始返回，`-i` 进入交互式评论 TUI，`--compact` 切换单行表）；`video comment post` 支持 `--root` / `--parent` 回复指定评论及 `-i/--image`（别名 `--pic`，可重复最多 9 张，支持 `jpg`/`png`/`gif`/`webp`）发表带图评论，`video comment like` 支持 `--cancel`；`user videos` 支持 `--keyword` 筛选，`user dynamics` 与 `feed` 均支持 `--offset <CURSOR>` 游标翻页。
 
 视频搜索需要让脚本或 Agent 筛选候选时，可用 `--json --compact` 输出单行 JSON。普通视频保留 BV/AV 号、链接、标题、UP 主、分区、简介、时长、发布日期及常用互动数据（播放、弹幕、点赞、收藏、评论），标题移除关键词高亮。分页字段和条目顺序保留，课程等其他类型的条目原样返回。单独使用 `--json` 仍会返回完整的搜索数据。
 

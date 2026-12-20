@@ -1858,26 +1858,50 @@ pub fn handle_video(cmd: VideoCommands) -> Result<()> {
                 message,
                 root,
                 parent,
+                images,
             } => {
                 if message.trim().is_empty() {
                     return Err(BiliLiveError::Input("评论内容不能为空".to_string()));
                 }
+                crate::api::comment::validate_comment_images(&images)?;
                 let cookies = crate::auth::ensure_csrf()?;
                 let aid = crate::api::video::resolve_video_aid(&video, Some(&cookies))?;
-                let data =
-                    crate::api::comment::post_comment(&cookies, aid, &message, root, parent)?;
+
+                let mut pictures = Vec::with_capacity(images.len());
+                for (idx, path) in images.iter().enumerate() {
+                    if !is_json() && !is_quiet() {
+                        user_info!(
+                            "正在上传评论图片 ({}/{})：{}...",
+                            idx + 1,
+                            images.len(),
+                            path.display()
+                        );
+                    }
+                    let pic = crate::api::comment::upload_comment_image(&cookies, path)?;
+                    pictures.push(pic);
+                }
+
+                let data = crate::api::comment::post_comment_with_pictures(
+                    &cookies, aid, &message, root, parent, &pictures,
+                )?;
                 let rpid = data["rpid"].as_i64().unwrap_or(0);
 
                 if is_json() {
-                    print_json(&json!({
+                    let mut payload = json!({
                         "success": true,
                         "aid": aid,
                         "rpid": rpid,
                         "message": message,
                         "data": data,
-                    }))?;
-                } else {
+                    });
+                    if !pictures.is_empty() {
+                        payload["pictures"] = json!(pictures);
+                    }
+                    print_json(&payload)?;
+                } else if pictures.is_empty() {
                     user_success!("评论发表成功 (rpid={})", rpid);
+                } else {
+                    user_success!("评论发表成功 (rpid={}，附图 {} 张)", rpid, pictures.len());
                 }
             }
 

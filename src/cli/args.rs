@@ -670,6 +670,10 @@ pub enum VideoCommentCommands {
         /// 父评论 RPID（回复二级评论时使用）
         #[arg(long, value_name = "RPID")]
         parent: Option<i64>,
+
+        /// 附加评论图片路径（本地 jpg/png/gif/webp，可重复传入，最多 9 张）
+        #[arg(short = 'i', long = "image", alias = "pic", value_name = "PATH")]
+        images: Vec<PathBuf>,
     },
 
     /// 点赞或取消点赞视频评论
@@ -2079,6 +2083,38 @@ mod tests {
         assert!(Cli::try_parse_from(["bit", "video", "comments", "BV1xx", "--page", "0"]).is_err());
 
         assert!(Cli::try_parse_from(["bit", "video", "comment", "post", "BV1xx", "nice"]).is_ok());
+        let post_with_images = Cli::try_parse_from([
+            "bit", "video", "comment", "post", "BV1xx", "nice", "--image", "a.png", "-i", "b.jpg",
+            "--pic", "c.webp",
+        ])
+        .unwrap();
+        assert!(matches!(
+            post_with_images.command,
+            Some(Commands::Video(VideoCommands::Comment(
+                VideoCommentCommands::Post { ref images, .. }
+            ))) if images == &[
+                PathBuf::from("a.png"),
+                PathBuf::from("b.jpg"),
+                PathBuf::from("c.webp"),
+            ]
+        ));
+        let post_image_before_pos = Cli::try_parse_from([
+            "bit", "video", "comment", "post", "-i", "a.png", "BV1xx", "nice", "--root", "10",
+            "--parent", "20",
+        ])
+        .unwrap();
+        assert!(matches!(
+            post_image_before_pos.command,
+            Some(Commands::Video(VideoCommands::Comment(
+                VideoCommentCommands::Post {
+                    ref video,
+                    ref message,
+                    root: Some(10),
+                    parent: Some(20),
+                    ref images,
+                }
+            ))) if video == "BV1xx" && message == "nice" && images == &[PathBuf::from("a.png")]
+        ));
         assert!(
             Cli::try_parse_from([
                 "bit", "video", "comment", "like", "BV1xx", "123", "--cancel"
