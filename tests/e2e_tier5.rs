@@ -3320,3 +3320,282 @@ fn t5_c3_11_subtitle_upload_tolerates_transient_poll_errors() {
         .count();
     assert!(polls >= 2, "expected a retry after the transient error");
 }
+
+const MOCK_PNG_BYTES: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01";
+
+#[test]
+fn t5_c4_01_comment_post_with_images_roundtrip() {
+    let server = MockBiliServer::start();
+    let env = TestEnv::new().with_server(&server).with_valid_cookies();
+
+    let img_jpg = env.work_dir().join("shot1.jpg");
+    let img_png = env.work_dir().join("shot2.png");
+    std::fs::write(&img_jpg, common::MOCK_JPEG_BYTES).unwrap();
+    std::fs::write(&img_png, MOCK_PNG_BYTES).unwrap();
+
+    // 1. 发表带 2 张图片的评论（--json）
+    let posted = env
+        .run_bt(&[
+            "--json",
+            "video",
+            "comment",
+            "post",
+            "BV1uJ411r7hL",
+            "带图评论测试",
+            "--image",
+            img_jpg.to_str().unwrap(),
+            "-i",
+            img_png.to_str().unwrap(),
+        ])
+        .assert_json_ok();
+
+    assert_eq!(posted["success"], true);
+    let rpid = posted["rpid"].as_i64().unwrap();
+    let pics = posted["pictures"]
+        .as_array()
+        .expect("pictures array in JSON");
+    assert_eq!(pics.len(), 2);
+    assert_eq!(
+        pics[0]["img_src"],
+        "https://i0.hdslb.com/bfs/new_dyn/mock_1.jpg"
+    );
+    assert_eq!(
+        pics[1]["img_src"],
+        "https://i0.hdslb.com/bfs/new_dyn/mock_2.png"
+    );
+
+    let reqs = server.requests();
+    let uploads: Vec<_> = reqs
+        .iter()
+        .filter(|r| r.method == "POST" && r.path == "/x/dynamic/feed/draw/upload_bfs")
+        .collect();
+    assert_eq!(uploads.len(), 2);
+    for (idx, (req, expected_mime)) in uploads
+        .iter()
+        .zip(["Content-Type: image/jpeg", "Content-Type: image/png"])
+        .enumerate()
+    {
+        let ct = req.header("content-type").unwrap_or("");
+        assert!(ct.starts_with("multipart/form-data; boundary="));
+        let body_text = String::from_utf8_lossy(&req.body);
+        assert!(body_text.contains("name=\"biz\"\r\n\r\nnew_dyn"));
+        assert!(body_text.contains("name=\"category\"\r\n\r\ndaily"));
+        assert!(body_text.contains("name=\"csrf\"\r\n\r\nmock_bili_jct_csrf"));
+        assert!(
+            body_text.contains(expected_mime),
+            "upload #{idx} missing {expected_mime}"
+        );
+    }
+
+    let add_req = reqs
+        .iter()
+        .find(|r| r.method == "POST" && r.path == "/x/v2/reply/add")
+        .expect("POST /x/v2/reply/add");
+    assert_eq!(add_req.form_param("oid"), Some("79677524"));
+    assert_eq!(add_req.form_param("message"), Some("带图评论测试"));
+    let sent_pics: Vec<serde_json::Value> = serde_json::from_str(
+        add_req
+            .form_param("pictures")
+            .expect("pictures form param"),
+    )
+    .unwrap();
+    assert_eq!(sent_pics.len(), 2);
+    assert_eq!(
+        sent_pics[0]["img_src"],
+        "https://i0.hdslb.com/bfs/new_dyn/mock_1.jpg"
+    );
+    assert_eq!(sent_pics[0]["img_width"], 800);
+    assert_eq!(sent_pics[0]["img_height"], 600);
+    assert!(sent_pics[0]["img_size"].as_f64().unwrap_or(0.0) > 0.0);
+
+    // 2. 评论列表回查应能看到附带图片
+    let listed = env
+        .run_bt(&["--json", "video", "comments", "BV1uJ411r7hL"])
+        .assert_json_ok();
+    let found = listed["replies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["rpid"].as_i64() == Some(rpid))
+        .expect("posted comment present in list");
+    assert_eq!(
+        found["content"]["pictures"][0]["img_src"],
+        "https://i0.hdslb.com/bfs/new_dyn/mock_1.jpg"
+    );
+    assert_eq!(
+        found["content"]["pictures"][1]["img_src"],
+        "https://i0.hdslb.com/bfs/new_dyn/mock_2.png"
+    );
+
+    // 3. 终端文本输出包含附图数量；纯文本评论不调用 upload_bfs 且不传 pictures 字段
+    server.reset_requests();
+    let tty_out = env.run_bt(&[
+        "video",
+        "comment",
+        "post",
+        "BV1uJ411r7hL",
+        "单图终端输出",
+        "--pic",
+        img_png.to_str().unwrap(),
+    ]);
+    tty_out.assert_exit(0);
+    assert!(
+        tty_out.stderr.contains("附图 1 张"),
+        "expected picture count in stderr, got: {}",
+        tty_out.stderr
+    );
+
+    server.reset_requests();
+    let plain = env
+        .run_bt(&["--json", "video", "comment", "post", "BV1uJ411r7hL", "纯文本"])
+        .assert_json_ok();
+    assert!(plain.get("pictures").is_none());
+    let plain_reqs = server.requests();
+    assert!(
+        plain_reqs
+            .iter()
+            .all(|r| r.path != "/x/dynamic/feed/draw/upload_bfs")
+    );
+    let plain_add = plain_reqs
+        .iter()
+        .find(|r| r.method == "POST" && r.path == "/x/v2/reply/add")
+        .unwrap();
+    assert!(plain_add.form_param("pictures").is_none());
+}
+
+#[test]
+fn t5_c4_02_comment_post_image_validation_fail_fast_no_network() {
+    let server = MockBiliServer::start();
+    let env = TestEnv::new().with_server(&server).with_valid_cookies();
+
+    let valid_png = env.work_dir().join("ok.png");
+    std::fs::write(&valid_png, MOCK_PNG_BYTES).unwrap();
+    let empty_png = env.work_dir().join("empty.png");
+    std::fs::write(&empty_png, b"").unwrap();
+    let fake_png = env.work_dir().join("fake.png");
+    std::fs::write(&fake_png, b"plain text not an image").unwrap();
+    let missing = env.work_dir().join("does_not_exist.jpg");
+
+    // 1. 文件不存在
+    env.run_bt(&[
+        "--json",
+        "video",
+        "comment",
+        "post",
+        "BV1uJ411r7hL",
+        "hello",
+        "--image",
+        missing.to_str().unwrap(),
+    ])
+    .assert_json_err(Some("Input"));
+
+    // 2. 空文件
+    env.run_bt(&[
+        "--json",
+        "video",
+        "comment",
+        "post",
+        "BV1uJ411r7hL",
+        "hello",
+        "--image",
+        empty_png.to_str().unwrap(),
+    ])
+    .assert_json_err(Some("Input"));
+
+    // 3. 非法格式（伪装后缀）
+    env.run_bt(&[
+        "--json",
+        "video",
+        "comment",
+        "post",
+        "BV1uJ411r7hL",
+        "hello",
+        "--image",
+        fake_png.to_str().unwrap(),
+    ])
+    .assert_json_err(Some("Input"));
+
+    // 4. 超过 9 张上限
+    let mut args = vec!["--json", "video", "comment", "post", "BV1uJ411r7hL", "hello"];
+    let valid_str = valid_png.to_str().unwrap();
+    for _ in 0..10 {
+        args.push("-i");
+        args.push(valid_str);
+    }
+    env.run_bt(&args).assert_json_err(Some("Input"));
+
+    // 5. 空白评论正文 + 合法图片也应前置拦截
+    env.run_bt(&[
+        "--json",
+        "video",
+        "comment",
+        "post",
+        "BV1uJ411r7hL",
+        "   ",
+        "--image",
+        valid_str,
+    ])
+    .assert_json_err(Some("Input"));
+
+    assert!(
+        server.requests().is_empty(),
+        "fail-fast validation should not send any HTTP request, got: {:?}",
+        server.requests()
+    );
+}
+
+#[test]
+fn t5_c4_03_comment_post_image_upload_failure_aborts_reply_add() {
+    let server = MockBiliServer::start();
+    let env = TestEnv::new().with_server(&server).with_valid_cookies();
+
+    let valid_png = env.work_dir().join("ok.png");
+    std::fs::write(&valid_png, MOCK_PNG_BYTES).unwrap();
+
+    // 1. 图床接口返回未登录 (-101) -> 映射为 Auth，且不会调用 /x/v2/reply/add
+    server.set_fault(
+        "/x/dynamic/feed/draw/upload_bfs",
+        FaultConfig::api_code(-101, "账号未登录"),
+    );
+    env.run_bt(&[
+        "--json",
+        "video",
+        "comment",
+        "post",
+        "BV1uJ411r7hL",
+        "hello",
+        "--image",
+        valid_png.to_str().unwrap(),
+    ])
+    .assert_json_err(Some("Auth"));
+    assert!(
+        server
+            .requests()
+            .iter()
+            .all(|r| r.path != "/x/v2/reply/add")
+    );
+
+    // 2. 图床接口返回 HTTP 500 -> 映射为 Api，且不会调用 /x/v2/reply/add
+    server.reset_requests();
+    server.set_fault(
+        "/x/dynamic/feed/draw/upload_bfs",
+        FaultConfig::http(500, "bfs down"),
+    );
+    env.run_bt(&[
+        "--json",
+        "video",
+        "comment",
+        "post",
+        "BV1uJ411r7hL",
+        "hello",
+        "--image",
+        valid_png.to_str().unwrap(),
+    ])
+    .assert_json_err(Some("Api"));
+    assert!(
+        server
+            .requests()
+            .iter()
+            .all(|r| r.path != "/x/v2/reply/add")
+    );
+}

@@ -293,6 +293,7 @@ pub struct MockComment {
     pub mid: i64,
     pub uname: String,
     pub message: String,
+    pub pictures: Vec<Value>,
     pub like: i64,
     pub action: i64,
     pub ctime: i64,
@@ -335,6 +336,7 @@ pub struct MockState {
     pub coined_videos: HashMap<i64, u32>,
     pub comments: Vec<MockComment>,
     pub next_rpid: i64,
+    pub next_bfs_image_id: u64,
     pub subtitles: Vec<MockSubtitle>,
     pub next_subtitle_id: i64,
     pub danmaku_xml_override: Option<String>,
@@ -451,6 +453,7 @@ impl MockState {
             mid: 293793435,
             uname: "测试评论用户".to_string(),
             message: "第一条测试评论".to_string(),
+            pictures: Vec::new(),
             like: 5,
             action: 0,
             ctime: 1700000000,
@@ -500,6 +503,7 @@ impl MockState {
             coined_videos: HashMap::new(),
             comments,
             next_rpid: 104192624481,
+            next_bfs_image_id: 1,
             subtitles: Vec::new(),
             next_subtitle_id: 2160000000000000001,
             danmaku_xml_override: None,
@@ -1831,7 +1835,8 @@ fn dispatch(
                             "level_info": { "current_level": 5 }
                         },
                         "content": {
-                            "message": c.message
+                            "message": c.message,
+                            "pictures": c.pictures
                         },
                         "reply_control": { "time_desc": "1小时前发布" }
                     })
@@ -1851,6 +1856,51 @@ fn dispatch(
             }))
         }
 
+        ("POST", "/x/dynamic/feed/draw/upload_bfs") => {
+            if !st.auth_logged_in {
+                return unauth_response();
+            }
+            let content_type = req.header("content-type").unwrap_or("");
+            if !content_type.starts_with("multipart/form-data;") {
+                return HttpResponse::json(json!({
+                    "code": -400,
+                    "message": "expected multipart/form-data",
+                    "ttl": 1
+                }));
+            }
+            let body_text = String::from_utf8_lossy(&req.body);
+            if !body_text.contains("name=\"file_up\"") || !body_text.contains("name=\"csrf\"") {
+                return HttpResponse::json(json!({
+                    "code": -400,
+                    "message": "missing multipart fields",
+                    "ttl": 1
+                }));
+            }
+            let ext = if body_text.contains("Content-Type: image/png") {
+                "png"
+            } else if body_text.contains("Content-Type: image/gif") {
+                "gif"
+            } else if body_text.contains("Content-Type: image/webp") {
+                "webp"
+            } else {
+                "jpg"
+            };
+            let seq = st.next_bfs_image_id;
+            st.next_bfs_image_id += 1;
+            let img_size = ((req.body.len() as f64) / 1024.0).max(0.5);
+            HttpResponse::json(json!({
+                "code": 0,
+                "message": "0",
+                "ttl": 1,
+                "data": {
+                    "image_url": format!("https://i0.hdslb.com/bfs/new_dyn/mock_{seq}.{ext}"),
+                    "image_width": 800,
+                    "image_height": 600,
+                    "img_size": img_size
+                }
+            }))
+        }
+
         ("POST", "/x/v2/reply/add") => {
             if !st.auth_logged_in {
                 return unauth_response();
@@ -1860,6 +1910,10 @@ fn dispatch(
                 .and_then(|v| v.parse::<i64>().ok())
                 .unwrap_or(79677524);
             let message = req.form_param("message").unwrap_or("").to_string();
+            let pictures: Vec<Value> = req
+                .form_param("pictures")
+                .and_then(|raw| serde_json::from_str::<Vec<Value>>(raw).ok())
+                .unwrap_or_default();
             let rpid = st.next_rpid;
             st.next_rpid += 1;
             let mid = st.mid;
@@ -1870,6 +1924,7 @@ fn dispatch(
                 mid,
                 uname,
                 message,
+                pictures,
                 like: 0,
                 action: 0,
                 ctime: 1700000200,

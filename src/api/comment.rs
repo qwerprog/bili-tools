@@ -4,6 +4,13 @@ use crate::error::{BiliLiveError, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+/// B 站单条评论最多可附加的图片数量
+pub const MAX_COMMENT_IMAGES: usize = 9;
+/// B 站评论图片单张文件体积上限（20 MiB）
+pub const MAX_COMMENT_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
 
 fn deserialize_null_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
 where
@@ -70,6 +77,15 @@ pub struct ReplyPicture {
     pub img_width: u32,
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub img_height: u32,
+}
+
+/// 已上传至 B 站 BFS 图床的评论图片元数据（用于 `POST /x/v2/reply/add` 的 `pictures` 参数）
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UploadedCommentPicture {
+    pub img_src: String,
+    pub img_width: u32,
+    pub img_height: u32,
+    pub img_size: f64,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -550,6 +566,221 @@ pub fn get_sub_replies(
     Ok(data)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ImageFormat {
+    mime: &'static str,
+    ext: &'static str,
+}
+
+fn detect_comment_image_format(bytes: &[u8]) -> Option<ImageFormat> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some(ImageFormat {
+            mime: "image/png",
+            ext: "png",
+        })
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some(ImageFormat {
+            mime: "image/jpeg",
+            ext: "jpg",
+        })
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some(ImageFormat {
+            mime: "image/gif",
+            ext: "gif",
+        })
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some(ImageFormat {
+            mime: "image/webp",
+            ext: "webp",
+        })
+    } else {
+        None
+    }
+}
+
+fn inspect_comment_image_file(path: &Path) -> Result<ImageFormat> {
+    let meta = std::fs::metadata(path)
+        .map_err(|e| BiliLiveError::Input(format!("无法读取评论图片 '{}': {e}", path.display())))?;
+    if !meta.is_file() {
+        return Err(BiliLiveError::Input(format!(
+            "评论图片不是有效文件: {}",
+            path.display()
+        )));
+    }
+    if meta.len() == 0 {
+        return Err(BiliLiveError::Input(format!(
+            "评论图片为空文件: {}",
+            path.display()
+        )));
+    }
+    if meta.len() > MAX_COMMENT_IMAGE_BYTES {
+        return Err(BiliLiveError::Input(format!(
+            "评论图片超过 20MB 上限: {}",
+            path.display()
+        )));
+    }
+
+    let mut file = std::fs::File::open(path)
+        .map_err(|e| BiliLiveError::Input(format!("无法打开评论图片 '{}': {e}", path.display())))?;
+    let mut header = [0u8; 16];
+    let n = file
+        .read(&mut header)
+        .map_err(|e| BiliLiveError::Input(format!("读取评论图片失败 '{}': {e}", path.display())))?;
+    detect_comment_image_format(&header[..n]).ok_or_else(|| {
+        BiliLiveError::Input(format!(
+            "评论图片格式不受支持（仅支持 jpg/png/gif/webp）: {}",
+            path.display()
+        ))
+    })
+}
+
+/// 本地校验待附加评论图片列表（数量上限、文件存在性、体积上限及格式魔数），在鉴权与网络请求前快速失败
+pub fn validate_comment_images(paths: &[PathBuf]) -> Result<()> {
+    if paths.len() > MAX_COMMENT_IMAGES {
+        return Err(BiliLiveError::Input(format!(
+            "单条评论最多附加 {MAX_COMMENT_IMAGES} 张图片，当前传入 {} 张",
+            paths.len()
+        )));
+    }
+    for path in paths {
+        let _ = inspect_comment_image_file(path)?;
+    }
+    Ok(())
+}
+
+fn sanitize_upload_filename(path: &Path, fallback_ext: &str) -> String {
+    let raw = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    let cleaned: String = raw
+        .chars()
+        .filter(|&c| !c.is_control() && c != '"' && c != '\\' && c != '/' && c != ';')
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        format!("image.{fallback_ext}")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn build_bfs_upload_multipart_body(
+    boundary: &str,
+    csrf: &str,
+    filename: &str,
+    mime: &str,
+    bytes: &[u8],
+) -> Vec<u8> {
+    let mut body = Vec::with_capacity(bytes.len() + 512);
+    for (name, value) in [("biz", "new_dyn"), ("category", "daily"), ("csrf", csrf)] {
+        body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        body.extend_from_slice(
+            format!("Content-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n")
+                .as_bytes(),
+        );
+    }
+    body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    body.extend_from_slice(
+        format!(
+            "Content-Disposition: form-data; name=\"file_up\"; filename=\"{filename}\"\r\n\
+             Content-Type: {mime}\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(bytes);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    body
+}
+
+/// 上传本地图片到 B 站 BFS 图床 (`POST /x/dynamic/feed/draw/upload_bfs`)，返回评论 `pictures` 所需元数据
+pub fn upload_comment_image(cookies: &Cookies, path: &Path) -> Result<UploadedCommentPicture> {
+    let _ = inspect_comment_image_file(path)?;
+    let bytes = std::fs::read(path)?;
+    if bytes.is_empty() {
+        return Err(BiliLiveError::Input(format!(
+            "评论图片为空文件: {}",
+            path.display()
+        )));
+    }
+    if bytes.len() as u64 > MAX_COMMENT_IMAGE_BYTES {
+        return Err(BiliLiveError::Input(format!(
+            "评论图片超过 20MB 上限: {}",
+            path.display()
+        )));
+    }
+    let format = detect_comment_image_format(&bytes).ok_or_else(|| {
+        BiliLiveError::Input(format!(
+            "评论图片格式不受支持（仅支持 jpg/png/gif/webp）: {}",
+            path.display()
+        ))
+    })?;
+
+    let filename = sanitize_upload_filename(path, format.ext);
+    let boundary = format!("----bit-comment-{}", uuid::Uuid::new_v4().simple());
+    let body = build_bfs_upload_multipart_body(
+        &boundary,
+        &cookies.bili_jct,
+        &filename,
+        format.mime,
+        &bytes,
+    );
+
+    let url = format!(
+        "{}/x/dynamic/feed/draw/upload_bfs",
+        crate::api::client::api_base_url()
+    );
+    let content_type = format!("multipart/form-data; boundary={boundary}");
+    let resp = crate::api::client::post(&url)
+        .with_header("User-Agent", DEFAULT_USER_AGENT)
+        .with_header("Origin", "https://www.bilibili.com")
+        .with_header("Referer", "https://www.bilibili.com/")
+        .with_header("Content-Type", &content_type)
+        .with_header("Cookie", cookies.cookie_header())
+        .with_body(body)
+        .send()?;
+
+    if resp.status_code >= 400 {
+        return Err(BiliLiveError::Api(format!(
+            "上传评论图片失败: HTTP {} {}",
+            resp.status_code, resp.reason_phrase
+        )));
+    }
+    let json: Value = serde_json::from_str(resp.as_str()?)?;
+    let code = json["code"].as_i64().unwrap_or(-1);
+    if code != 0 {
+        let msg = json["message"].as_str().unwrap_or("未知错误");
+        return Err(map_comment_api_error(code, msg, "上传评论图片"));
+    }
+
+    let data = &json["data"];
+    let img_src = data["image_url"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| BiliLiveError::Parse("上传评论图片响应缺少 image_url 字段".to_string()))?
+        .to_string();
+    let img_width = data["image_width"]
+        .as_u64()
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(0);
+    let img_height = data["image_height"]
+        .as_u64()
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(0);
+    let img_size = data["img_size"]
+        .as_f64()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or_else(|| (bytes.len() as f64) / 1024.0);
+
+    Ok(UploadedCommentPicture {
+        img_src,
+        img_width,
+        img_height,
+        img_size,
+    })
+}
+
 /// 发布评论或回复 (`POST /x/v2/reply/add`)
 pub fn post_comment(
     cookies: &Cookies,
@@ -558,8 +789,26 @@ pub fn post_comment(
     root: Option<i64>,
     parent: Option<i64>,
 ) -> Result<Value> {
+    post_comment_with_pictures(cookies, aid, message, root, parent, &[])
+}
+
+/// 发布带图评论或回复 (`POST /x/v2/reply/add`)
+pub fn post_comment_with_pictures(
+    cookies: &Cookies,
+    aid: i64,
+    message: &str,
+    root: Option<i64>,
+    parent: Option<i64>,
+    pictures: &[UploadedCommentPicture],
+) -> Result<Value> {
     if message.trim().is_empty() {
         return Err(BiliLiveError::Input("评论内容不能为空".to_string()));
+    }
+    if pictures.len() > MAX_COMMENT_IMAGES {
+        return Err(BiliLiveError::Input(format!(
+            "单条评论最多附加 {MAX_COMMENT_IMAGES} 张图片，当前传入 {} 张",
+            pictures.len()
+        )));
     }
 
     let aid_str = aid.to_string();
@@ -575,6 +824,11 @@ pub fn post_comment(
     }
     if let Some(p) = parent {
         params.push(("parent", p.to_string()));
+    }
+    if !pictures.is_empty() {
+        let pictures_json =
+            serde_json::to_string(pictures).map_err(|e| BiliLiveError::Parse(e.to_string()))?;
+        params.push(("pictures", pictures_json));
     }
 
     let body =
@@ -1044,5 +1298,273 @@ mod tests {
             Some("https://i0.hdslb.com/bfs/emote/x.png")
         );
         assert!(!map.contains_key("[异常]"));
+    }
+
+    #[test]
+    fn test_detect_comment_image_format_and_sanitize_filename() {
+        let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+        let jpg = &[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+        let gif87 = b"GIF87a\x01\x00\x01\x00";
+        let gif89 = b"GIF89a\x01\x00\x01\x00";
+        let webp = b"RIFF\x12\x00\x00\x00WEBPVP8 ";
+
+        assert_eq!(
+            detect_comment_image_format(png),
+            Some(ImageFormat {
+                mime: "image/png",
+                ext: "png",
+            })
+        );
+        assert_eq!(
+            detect_comment_image_format(jpg),
+            Some(ImageFormat {
+                mime: "image/jpeg",
+                ext: "jpg",
+            })
+        );
+        assert_eq!(
+            detect_comment_image_format(gif87),
+            Some(ImageFormat {
+                mime: "image/gif",
+                ext: "gif",
+            })
+        );
+        assert_eq!(
+            detect_comment_image_format(gif89),
+            Some(ImageFormat {
+                mime: "image/gif",
+                ext: "gif",
+            })
+        );
+        assert_eq!(
+            detect_comment_image_format(webp),
+            Some(ImageFormat {
+                mime: "image/webp",
+                ext: "webp",
+            })
+        );
+        assert_eq!(detect_comment_image_format(b"hello world"), None);
+        assert_eq!(detect_comment_image_format(b"RIFF1234"), None);
+        assert_eq!(detect_comment_image_format(b""), None);
+
+        assert_eq!(
+            sanitize_upload_filename(Path::new("shot\"bad;\r\n.png"), "png"),
+            "shotbad.png"
+        );
+        assert_eq!(
+            sanitize_upload_filename(Path::new("\";\n"), "jpg"),
+            "image.jpg"
+        );
+    }
+
+    #[test]
+    fn test_validate_comment_images_guards() {
+        let dir = tempfile::tempdir().unwrap();
+        let valid_png = dir.path().join("ok.png");
+        std::fs::write(&valid_png, b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR").unwrap();
+        let valid_gif = dir.path().join("ok.gif");
+        std::fs::write(&valid_gif, b"GIF89a\x01\x00\x01\x00").unwrap();
+        let empty = dir.path().join("empty.png");
+        std::fs::write(&empty, b"").unwrap();
+        let fake_png = dir.path().join("fake.png");
+        std::fs::write(&fake_png, b"not actually a png").unwrap();
+        let missing = dir.path().join("missing.jpg");
+
+        assert!(validate_comment_images(&[valid_png.clone(), valid_gif.clone()]).is_ok());
+        assert!(matches!(
+            validate_comment_images(&[missing]).unwrap_err(),
+            BiliLiveError::Input(_)
+        ));
+        assert!(matches!(
+            validate_comment_images(&[dir.path().to_path_buf()]).unwrap_err(),
+            BiliLiveError::Input(_)
+        ));
+        assert!(matches!(
+            validate_comment_images(&[empty]).unwrap_err(),
+            BiliLiveError::Input(_)
+        ));
+        assert!(matches!(
+            validate_comment_images(&[fake_png]).unwrap_err(),
+            BiliLiveError::Input(_)
+        ));
+
+        let too_many: Vec<PathBuf> = (0..=MAX_COMMENT_IMAGES)
+            .map(|_| valid_png.clone())
+            .collect();
+        assert!(matches!(
+            validate_comment_images(&too_many).unwrap_err(),
+            BiliLiveError::Input(_)
+        ));
+    }
+
+    #[test]
+    fn test_build_bfs_upload_multipart_body() {
+        let payload = b"\x89PNG\r\n\x1a\nTESTBYTES";
+        let body = build_bfs_upload_multipart_body(
+            "test-boundary",
+            "csrf_123",
+            "demo.png",
+            "image/png",
+            payload,
+        );
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains(
+            "--test-boundary\r\nContent-Disposition: form-data; name=\"biz\"\r\n\r\nnew_dyn\r\n"
+        ));
+        assert!(text.contains(
+            "--test-boundary\r\nContent-Disposition: form-data; name=\"category\"\r\n\r\ndaily\r\n"
+        ));
+        assert!(text.contains(
+            "--test-boundary\r\nContent-Disposition: form-data; name=\"csrf\"\r\n\r\ncsrf_123\r\n"
+        ));
+        assert!(text.contains(
+            "Content-Disposition: form-data; name=\"file_up\"; filename=\"demo.png\"\r\nContent-Type: image/png\r\n\r\n"
+        ));
+        assert!(body.windows(payload.len()).any(|w| w == payload));
+        assert!(text.ends_with("\r\n--test-boundary--\r\n"));
+    }
+
+    #[test]
+    fn test_upload_comment_image_and_post_with_pictures_http_mock() {
+        use std::io::{BufRead, BufReader, Read as _, Write};
+        use std::net::TcpListener;
+
+        let _lock = crate::api::client::TEST_ENV_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        struct RestoreApi(Option<String>);
+        impl Drop for RestoreApi {
+            fn drop(&mut self) {
+                unsafe {
+                    match &self.0 {
+                        Some(v) => std::env::set_var("BT_API_BASE_URL", v),
+                        None => std::env::remove_var("BT_API_BASE_URL"),
+                    }
+                }
+            }
+        }
+        let _restore = RestoreApi(std::env::var("BT_API_BASE_URL").ok());
+
+        let dir = tempfile::tempdir().unwrap();
+        let img_path = dir.path().join("sample.png");
+        let png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x01\x02\x03";
+        std::fs::write(&img_path, png_bytes).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        unsafe {
+            std::env::set_var("BT_API_BASE_URL", format!("http://127.0.0.1:{port}"));
+        }
+
+        let handle = std::thread::spawn(move || {
+            for idx in 0..5 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                reader.read_line(&mut first).unwrap();
+                let mut content_len = 0usize;
+                let mut content_type = String::new();
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                    let lower = line.to_ascii_lowercase();
+                    if let Some(rest) = lower.strip_prefix("content-length:") {
+                        content_len = rest.trim().parse().unwrap_or(0);
+                    }
+                    if lower.starts_with("content-type:") {
+                        content_type = line.split_once(':').unwrap().1.trim().to_string();
+                    }
+                }
+                let mut body = vec![0u8; content_len];
+                if content_len > 0 {
+                    reader.read_exact(&mut body).unwrap();
+                }
+
+                let resp_body = match idx {
+                    0 => {
+                        assert!(first.starts_with("POST /x/dynamic/feed/draw/upload_bfs "));
+                        assert!(content_type.starts_with("multipart/form-data; boundary="));
+                        let body_text = String::from_utf8_lossy(&body);
+                        assert!(body_text.contains("name=\"biz\"\r\n\r\nnew_dyn"));
+                        assert!(body_text.contains("name=\"category\"\r\n\r\ndaily"));
+                        assert!(body_text.contains("name=\"csrf\"\r\n\r\ncsrf_tok"));
+                        assert!(body_text.contains("filename=\"sample.png\""));
+                        assert!(body_text.contains("Content-Type: image/png"));
+                        assert!(body.windows(png_bytes.len()).any(|w| w == png_bytes));
+                        r#"{"code":0,"message":"0","data":{"image_url":"https://i0.hdslb.com/bfs/new_dyn/demo.png","image_width":640,"image_height":480,"img_size":12.5}}"#
+                    }
+                    1 => {
+                        assert!(first.starts_with("POST /x/v2/reply/add "));
+                        let form: HashMap<String, String> =
+                            url::form_urlencoded::parse(&body).into_owned().collect();
+                        assert_eq!(form.get("oid").map(String::as_str), Some("79677524"));
+                        assert_eq!(form.get("message").map(String::as_str), Some("带图评论"));
+                        assert_eq!(form.get("csrf").map(String::as_str), Some("csrf_tok"));
+                        let pics: Vec<UploadedCommentPicture> =
+                            serde_json::from_str(form.get("pictures").unwrap()).unwrap();
+                        assert_eq!(pics.len(), 1);
+                        assert_eq!(pics[0].img_src, "https://i0.hdslb.com/bfs/new_dyn/demo.png");
+                        assert_eq!(pics[0].img_width, 640);
+                        assert_eq!(pics[0].img_height, 480);
+                        assert!((pics[0].img_size - 12.5).abs() < f64::EPSILON);
+                        r#"{"code":0,"message":"0","data":{"rpid":12345}}"#
+                    }
+                    2 => r#"{"code":-101,"message":"账号未登录"}"#,
+                    3 => r#"{"code":12002,"message":"风控拦截"}"#,
+                    _ => r#"{"code":0,"message":"0","data":{}}"#,
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+
+        let cookies = test_cookies();
+        let pic = upload_comment_image(&cookies, &img_path).unwrap();
+        assert_eq!(pic.img_src, "https://i0.hdslb.com/bfs/new_dyn/demo.png");
+        assert_eq!(pic.img_width, 640);
+        assert_eq!(pic.img_height, 480);
+        assert!((pic.img_size - 12.5).abs() < f64::EPSILON);
+
+        let posted = post_comment_with_pictures(
+            &cookies,
+            79677524,
+            "带图评论",
+            None,
+            None,
+            std::slice::from_ref(&pic),
+        )
+        .unwrap();
+        assert_eq!(posted["rpid"], 12345);
+
+        assert!(matches!(
+            upload_comment_image(&cookies, &img_path).unwrap_err(),
+            BiliLiveError::Auth(_)
+        ));
+        assert!(matches!(
+            upload_comment_image(&cookies, &img_path).unwrap_err(),
+            BiliLiveError::Api(_)
+        ));
+        assert!(matches!(
+            upload_comment_image(&cookies, &img_path).unwrap_err(),
+            BiliLiveError::Parse(_)
+        ));
+
+        let too_many = vec![pic; MAX_COMMENT_IMAGES + 1];
+        assert!(matches!(
+            post_comment_with_pictures(&cookies, 79677524, "too many", None, None, &too_many)
+                .unwrap_err(),
+            BiliLiveError::Input(_)
+        ));
+
+        handle.join().unwrap();
     }
 }
